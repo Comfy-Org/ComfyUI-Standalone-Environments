@@ -1,10 +1,12 @@
-# NVIDIA RTX Spark requirements (Windows ARM64, CUDA 13.4 developer preview)
-# These exact NVIDIA nightlies are ephemeral. Bump the three dated pins together.
---extra-index-url https://pypi.nvidia.com/nvtorch_oot_nightly
+# NVIDIA RTX Spark requirements (Windows ARM64, CUDA 13.5)
+# Release builds from NVIDIA's index. Its newest torchvision and torchaudio
+# builds for cu135 are 0.29.2 and 2.11.1, and both accept torch 2.15.0.
+# Bump the three pins together.
+--extra-index-url https://pypi.nvidia.com/nvtorch_oot
 
-torch==2.15.0.dev20260902+cu134
-torchvision==0.30.0.dev20260902+cu134
-torchaudio==2.11.0.dev20260902+cu134
+torch==2.15.0+cu135
+torchvision==0.29.2+cu135
+torchaudio==2.11.1+cu135
 
 # Newer cryptography releases currently omit win_arm64 wheels. This is the
 # newest public abi3 wheel compatible with Python 3.13 on Windows ARM64.
