@@ -259,6 +259,15 @@ class OpenCvWheelCache(unittest.TestCase):
                                  self.release.index("\n  publish-manifests:\n")]
         self.assertEqual(re.findall(r"(?m)^    needs: (.+)$", build_job), ["plan"])
 
+    def test_metadata_publishes_are_serialized_and_merge_manifests(self):
+        publish = self.release[self.release.index("\n  publish-manifests:\n"):]
+        self.assertRegex(publish, r"(?m)^    concurrency:\n      group: \S+\n"
+                                  r"      cancel-in-progress: false$")
+        # The tag comes from the built manifests, which carry it even when a
+        # dispatch auto-computed it, and the release's manifests.json is merged.
+        self.assertIn("tag_name: ${{ steps.combine.outputs.tag }}", publish)
+        self.assertIn('"gh", "release", "download", tag', publish)
+
 
 class WorkflowParity(unittest.TestCase):
     """build_local.py mirrors the CI workflow's env and the variants in

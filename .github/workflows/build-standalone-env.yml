@@ -545,6 +545,13 @@ jobs:
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest
     name: Publish manifests
+    # Serialize publishes so two runs (say, two partial builds dispatched
+    # back to back) cannot both read latest.json and the release's
+    # manifests.json before either writes, which would drop one run's
+    # variants.
+    concurrency:
+      group: publish-standalone-env-metadata
+      cancel-in-progress: false
     # Expose R2_BUCKET_NAME at the job level so step-level `if:` expressions can
     # reference it via the `env` context — `secrets` is not allowed in `if:`.
     env:
@@ -562,24 +569,61 @@ jobs:
           pattern: r2-size-*
           merge-multiple: false
 
+      # The release tag comes from the manifests: a dispatch without
+      # release_tag auto-computes it inside the build legs, so neither
+      # github.ref nor the inputs carry it. A partial run can land in a
+      # release that already has other variants, so merge into the
+      # release's existing manifests.json instead of replacing it.
       - name: Combine manifests
-        shell: bash
+        id: combine
+        shell: python
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python -c "
-          import json, glob
+          import glob, json, os, subprocess
+
           manifests = []
-          for f in sorted(glob.glob('manifest-*/manifest.json')):
+          for f in sorted(glob.glob("manifest-*/manifest.json")):
               with open(f) as fh:
                   manifests.append(json.load(fh))
+          tags = sorted({m["version"] for m in manifests})
+          if not tags:
+              print("No manifests were built; nothing to upload.")
+              raise SystemExit(0)
+          if len(tags) > 1:
+              print(f"::warning::Legs resolved different release tags ({', '.join(tags)}); "
+                    "skipping the manifests.json release upload.")
+              raise SystemExit(0)
+          tag = tags[0]
+
+          download = subprocess.run(
+              ["gh", "release", "download", tag, "--pattern", "manifests.json",
+               "--output", "existing-manifests.json",
+               "--repo", os.environ["GITHUB_REPOSITORY"]],
+              capture_output=True, text=True)
+          if download.returncode == 0:
+              with open("existing-manifests.json") as fh:
+                  existing = json.load(fh)
+              built = {m["id"] for m in manifests}
+              kept = [m for m in existing if m.get("id") not in built]
+              if kept:
+                  print("Keeping from the release:", ", ".join(m.get("id", "?") for m in kept))
+              manifests = sorted(kept + manifests, key=lambda m: m.get("id", ""))
+          else:
+              print(f"No manifests.json on {tag} yet: {download.stderr.strip()}")
+
+          with open("manifests.json", "w") as fh:
+              json.dump(manifests, fh, indent=2)
+          print("=== manifests.json ===")
           print(json.dumps(manifests, indent=2))
-          " > manifests.json
-          echo "=== manifests.json ==="
-          cat manifests.json
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"tag={tag}\n")
 
       - name: Upload manifests to release
+        if: ${{ steps.combine.outputs.tag != '' }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
+          tag_name: ${{ steps.combine.outputs.tag }}
           files: manifests.json
           fail_on_unmatched_files: false
           draft: true

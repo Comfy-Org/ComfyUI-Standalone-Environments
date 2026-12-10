@@ -49,8 +49,11 @@ gh workflow run build-standalone-env.yml -f variants=beta-win-nvidia-arm64
 
 An id that is not in the file fails the run before anything builds. The
 publish step merges the new releases into `latest.json` and into each built
-vendor's `releases.json`, so the variants you didn't build keep their
-current releases. Tag pushes always build every variant, so leave a
+vendor's `releases.json`, and into the release's `manifests.json` when
+`release_tag` names a release that already exists, so the variants you
+didn't build keep their current releases. Publishes queue behind each
+other, so partial runs started back to back don't overwrite each other's
+metadata. Tag pushes always build every variant, so leave a
 partial run's draft GitHub release unpublished: publishing it pushes the
 tag, which starts a build of every variant.
 

@@ -22,6 +22,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/build-win-arm64-wheels.yml
+      - .github/build-variants.yml
       - .github/workflows/build-standalone-env.yml
       - requirements-nvidia-arm64.txt
       - scripts/build_opencv_arm64.py
