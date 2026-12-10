@@ -37,6 +37,26 @@ editing this file - no app release needed.
   in the refresh script; old app versions ignore the nightly kind
   entirely.
 
+## Building some of the variants
+
+The `Build Standalone Environment` workflow builds every variant in
+`.github/build-variants.yml`. To build only some of them, run it with the
+`variants` input set to their ids, comma- or space-separated:
+
+```powershell
+gh workflow run build-standalone-env.yml -f variants=beta-win-nvidia-arm64
+```
+
+An id that is not in the file fails the run before anything builds. The
+publish step merges the new releases into `latest.json` and into each built
+vendor's `releases.json`, and into the release's `manifests.json` when
+`release_tag` names a release that already exists, so the variants you
+didn't build keep their current releases. Publishes queue behind each
+other, so partial runs started back to back don't overwrite each other's
+metadata. Tag pushes always build every variant, so leave a
+partial run's draft GitHub release unpublished: publishing it pushes the
+tag, which starts a build of every variant.
+
 ## Building and testing environments locally (no publishing)
 
 `scripts/build_local.py` reproduces the `Build Standalone Environment`
@@ -70,6 +90,6 @@ disabled, so a failure against the local server fails loudly instead of
 silently falling back to production metadata. Local builds default to a
 `<ref>-local1` tag; keep a `-local` suffix so a local artifact can never
 shadow a real release tag. Keep `build_local.py`'s constants in sync
-with the workflow matrix when it changes; `scripts/test_local_tooling.py`
-covers the metadata generation
+with the workflow and `.github/build-variants.yml` when they change;
+`scripts/test_local_tooling.py` covers the metadata generation
 (`python -m unittest scripts.test_local_tooling`).

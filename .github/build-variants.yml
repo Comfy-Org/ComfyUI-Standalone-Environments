@@ -1,0 +1,59 @@
+# Variants the Build Standalone Environment workflow builds. Tag pushes build
+# every entry; a workflow_dispatch builds only the ids in its `variants` input
+# when that is set. scripts/build_local.py mirrors these entries, and
+# scripts/test_local_tooling.py fails when the two drift.
+
+# Windows
+# The beta- prefix keeps this bundle out of shipped desktops: their
+# install wizard lists only win-/mac-/linux- vendor ids, so an x64
+# user never sees (or gets recommended) an ARM64 card. Rename to
+# win-nvidia-arm64 once a desktop release ships the architecture
+# filter (Comfy-Desktop#1481).
+- id: beta-win-nvidia-arm64
+  os: windows-11-arm
+  python_platform: aarch64-pc-windows-msvc
+  vendor_requirements: requirements-nvidia-arm64.txt
+- id: win-nvidia
+  os: windows-latest
+  python_platform: x86_64-pc-windows-msvc
+  vendor_requirements: requirements-nvidia.txt
+# - id: win-nvidia-cu128
+#   os: windows-latest
+#   python_platform: x86_64-pc-windows-msvc
+#   vendor_requirements: requirements-nvidia-cu128.txt
+# - id: win-nvidia-cu126
+#   os: windows-latest
+#   python_platform: x86_64-pc-windows-msvc
+#   vendor_requirements: requirements-nvidia-cu126.txt
+- id: win-intel-xpu
+  os: windows-latest
+  python_platform: x86_64-pc-windows-msvc
+  vendor_requirements: requirements-intel.txt
+# ROCm 7.14 multi-arch wheels cover Python 3.10-3.14, so win-amd
+# uses the workspace default Python like every other variant.
+- id: win-amd
+  os: windows-latest
+  python_platform: x86_64-pc-windows-msvc
+  vendor_requirements: requirements-amd-win.txt
+- id: win-cpu
+  os: windows-latest
+  python_platform: x86_64-pc-windows-msvc
+  vendor_requirements: requirements-cpu.txt
+# Linux
+- id: linux-nvidia
+  os: ubuntu-latest
+  python_platform: x86_64-unknown-linux-gnu
+  vendor_requirements: requirements-nvidia.txt
+- id: linux-amd
+  os: ubuntu-latest
+  python_platform: x86_64-unknown-linux-gnu
+  vendor_requirements: requirements-amd.txt
+- id: linux-intel-xpu
+  os: ubuntu-latest
+  python_platform: x86_64-unknown-linux-gnu
+  vendor_requirements: requirements-intel.txt
+# macOS
+- id: mac-mps
+  os: macos-latest
+  python_platform: aarch64-apple-darwin
+  vendor_requirements: requirements-mac.txt

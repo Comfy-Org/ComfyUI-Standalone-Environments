@@ -13,6 +13,7 @@ on:
       - scripts/serve_local.py
       - scripts/test_local_tooling.py
       # Parity tests compare build_local.py constants to the CI matrix.
+      - .github/build-variants.yml
       - .github/workflows/build-standalone-env.yml
       - .github/workflows/build-win-arm64-wheels.yml
       - .github/workflows/test-local-tooling.yml
@@ -25,6 +26,7 @@ on:
       - scripts/build_local.py
       - scripts/serve_local.py
       - scripts/test_local_tooling.py
+      - .github/build-variants.yml
       - .github/workflows/build-standalone-env.yml
       - .github/workflows/build-win-arm64-wheels.yml
       - .github/workflows/test-local-tooling.yml
