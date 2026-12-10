@@ -40,7 +40,8 @@ from build_opencv_arm64 import build as build_opencv_wheels
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-# Mirror the workflow's top-level env + matrix. Update together.
+# Mirror the workflow's top-level env and .github/build-variants.yml.
+# Update together.
 PYTHON_VERSION = "3.13.12"
 PBS_RELEASE = "20260211"
 

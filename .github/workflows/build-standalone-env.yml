@@ -14,6 +14,10 @@ on:
         description: "Release tag override (leave empty to auto-compute v{comfyui}-env{N})"
         required: false
         default: ""
+      variants:
+        description: "Variant ids to build, comma- or space-separated, from .github/build-variants.yml (leave empty to build all)"
+        required: false
+        default: ""
 
 env:
   PYTHON_VERSION: "3.13.12"
@@ -23,65 +27,46 @@ permissions:
   contents: write
 
 jobs:
+  # Picks this run's matrix from .github/build-variants.yml. Tag pushes have no
+  # inputs, so they build every variant. An unknown id fails the run here,
+  # before anything builds or publishes.
+  plan:
+    runs-on: ubuntu-latest
+    name: Select variants
+    outputs:
+      include: ${{ steps.select.outputs.include }}
+    steps:
+      - name: Checkout launcher repo
+        uses: actions/checkout@v4
+
+      - name: Select variants
+        id: select
+        shell: python
+        env:
+          REQUESTED: ${{ inputs.variants }}
+        run: |
+          import json, os, re, subprocess, sys
+
+          variants = json.loads(subprocess.check_output(
+              ["yq", "--output-format=json", ".", ".github/build-variants.yml"]))
+          known = [v["id"] for v in variants]
+          requested = {t for t in re.split(r"[\s,]+", os.environ.get("REQUESTED", "")) if t}
+          unknown = sorted(requested - set(known))
+          if unknown:
+              print(f"::error::Unknown variant(s): {', '.join(unknown)}. "
+                    f"Known variants: {', '.join(known)}")
+              sys.exit(1)
+          selected = [v for v in variants if not requested or v["id"] in requested]
+          print("Building:", ", ".join(v["id"] for v in selected))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"include={json.dumps(selected, separators=(',', ':'))}\n")
+
   build:
+    needs: plan
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Windows
-          # The beta- prefix keeps this bundle out of shipped desktops: their
-          # install wizard lists only win-/mac-/linux- vendor ids, so an x64
-          # user never sees (or gets recommended) an ARM64 card. Rename to
-          # win-nvidia-arm64 once a desktop release ships the architecture
-          # filter (Comfy-Desktop#1481).
-          - id: beta-win-nvidia-arm64
-            os: windows-11-arm
-            python_platform: aarch64-pc-windows-msvc
-            vendor_requirements: requirements-nvidia-arm64.txt
-          - id: win-nvidia
-            os: windows-latest
-            python_platform: x86_64-pc-windows-msvc
-            vendor_requirements: requirements-nvidia.txt
-          # - id: win-nvidia-cu128
-          #   os: windows-latest
-          #   python_platform: x86_64-pc-windows-msvc
-          #   vendor_requirements: requirements-nvidia-cu128.txt
-          # - id: win-nvidia-cu126
-          #   os: windows-latest
-          #   python_platform: x86_64-pc-windows-msvc
-          #   vendor_requirements: requirements-nvidia-cu126.txt
-          - id: win-intel-xpu
-            os: windows-latest
-            python_platform: x86_64-pc-windows-msvc
-            vendor_requirements: requirements-intel.txt
-          # ROCm 7.14 multi-arch wheels cover Python 3.10-3.14, so win-amd
-          # uses the workspace default Python like every other variant.
-          - id: win-amd
-            os: windows-latest
-            python_platform: x86_64-pc-windows-msvc
-            vendor_requirements: requirements-amd-win.txt
-          - id: win-cpu
-            os: windows-latest
-            python_platform: x86_64-pc-windows-msvc
-            vendor_requirements: requirements-cpu.txt
-          # Linux
-          - id: linux-nvidia
-            os: ubuntu-latest
-            python_platform: x86_64-unknown-linux-gnu
-            vendor_requirements: requirements-nvidia.txt
-          - id: linux-amd
-            os: ubuntu-latest
-            python_platform: x86_64-unknown-linux-gnu
-            vendor_requirements: requirements-amd.txt
-          - id: linux-intel-xpu
-            os: ubuntu-latest
-            python_platform: x86_64-unknown-linux-gnu
-            vendor_requirements: requirements-intel.txt
-          # macOS
-          - id: mac-mps
-            os: macos-latest
-            python_platform: aarch64-apple-darwin
-            vendor_requirements: requirements-mac.txt
+        include: ${{ fromJSON(needs.plan.outputs.include) }}
 
     runs-on: ${{ matrix.os }}
     name: Build ${{ matrix.id }}
@@ -551,12 +536,13 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   publish-manifests:
-    needs: build
+    needs: [plan, build]
     # Run even when a matrix leg failed: every leg uploads its own archive and
     # manifest.json to R2 before this job, so skipping it would leave the
     # successful legs' archives uncatalogued (no latest.json/releases.json).
-    # The failed leg still fails the run.
-    if: ${{ !cancelled() }}
+    # The failed leg still fails the run. A failed plan built nothing, so
+    # there is nothing to publish.
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest
     name: Publish manifests
     # Expose R2_BUCKET_NAME at the job level so step-level `if:` expressions can

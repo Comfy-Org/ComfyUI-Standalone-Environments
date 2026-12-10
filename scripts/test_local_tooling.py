@@ -254,29 +254,33 @@ class OpenCvWheelCache(unittest.TestCase):
             self.assertIn("scripts/build_opencv_arm64.py --work-dir build/opencv", text)
         self.assertIn("build/opencv/wheels/*.whl", self.release)
 
-    def test_platform_builds_do_not_wait_for_another_job(self):
+    def test_platform_builds_wait_only_for_variant_selection(self):
         build_job = self.release[self.release.index("\n  build:\n"):
                                  self.release.index("\n  publish-manifests:\n")]
-        self.assertNotRegex(build_job, r"(?m)^    needs:")
+        self.assertEqual(re.findall(r"(?m)^    needs: (.+)$", build_job), ["plan"])
 
 
 class WorkflowParity(unittest.TestCase):
-    """build_local.py mirrors the CI workflow's env + matrix; these fail
-    when build-standalone-env.yml changes without updating the tooling."""
+    """build_local.py mirrors the CI workflow's env and the variants in
+    .github/build-variants.yml; these fail when either changes without
+    updating the tooling."""
 
     @classmethod
     def setUpClass(cls):
-        workflow = (Path(__file__).resolve().parent.parent
-                    / ".github" / "workflows" / "build-standalone-env.yml")
-        cls.text = workflow.read_text(encoding="utf-8")
-        # Matrix entries end where the job body begins. Commented-out
-        # entries don't match the anchored regex.
-        matrix = cls.text[:cls.text.index("runs-on: ${{ matrix.os }}")]
+        root = Path(__file__).resolve().parent.parent
+        cls.text = (root / ".github" / "workflows"
+                    / "build-standalone-env.yml").read_text(encoding="utf-8")
+        matrix = (root / ".github" / "build-variants.yml").read_text(encoding="utf-8")
+        # Commented-out entries don't match the anchored regex.
         starts = [(m.start(), m.group(1))
-                  for m in re.finditer(r"^\s+- id: ([\w-]+)$", matrix, re.M)]
+                  for m in re.finditer(r"^- id: ([\w-]+)$", matrix, re.M)]
         ends = [s for s, _ in starts[1:]] + [len(matrix)]
         cls.entries = {vid: matrix[start:end]
                        for (start, vid), end in zip(starts, ends)}
+
+    def test_build_matrix_comes_from_the_variants_file(self):
+        self.assertIn('".github/build-variants.yml"', self.text)
+        self.assertIn("include: ${{ fromJSON(needs.plan.outputs.include) }}", self.text)
 
     def test_python_and_pbs_defaults_match(self):
         self.assertIn(f'PYTHON_VERSION: "{build_local.PYTHON_VERSION}"', self.text)
