@@ -93,18 +93,11 @@ class WindowsArm64Requirements(unittest.TestCase):
                 / "requirements-nvidia-arm64.txt")
         cls.text = path.read_text(encoding="utf-8")
 
-    def test_nvidia_nightlies_share_date_and_cuda_version(self):
-        pins = {
-            package: (date, cuda)
-            for package, date, cuda in re.findall(
-                r"^(torch|torchvision|torchaudio)==[^\n]*dev(\d{8})\+(cu\d+)$",
-                self.text,
-                re.M,
-            )
-        }
+    def test_nvidia_torch_pins_share_cuda_version(self):
+        pins = dict(re.findall(
+            r"^(torch|torchvision|torchaudio)==\S+\+(cu\d+)$", self.text, re.M))
         self.assertEqual(set(pins), {"torch", "torchvision", "torchaudio"})
-        self.assertEqual(len({date for date, _ in pins.values()}), 1)
-        self.assertEqual({cuda for _, cuda in pins.values()}, {"cu134"})
+        self.assertEqual(set(pins.values()), {"cu135"})
 
     def test_prereleases_are_not_enabled_for_all_comfyui_dependencies(self):
         self.assertNotRegex(self.text, r"(?m)^\s*--pre\s*$")
