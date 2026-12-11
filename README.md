@@ -66,8 +66,8 @@ not launch ComfyUI or run automated QA on the bundle.
    [Promote Standalone Environment](https://github.com/Comfy-Org/ComfyUI-Standalone-Environments/actions/workflows/promote-standalone-env.yml).
    Select **Run workflow** on `main`. Enter the variant id, choose
    `promote`, paste the exact bundle tag from the reminder and run it.
-   Dispatching the workflow signs off on QA for that variant. The job
-   honors any rules configured on the `standalone-production` environment.
+   Running the workflow signs off on QA and publishes that variant
+   immediately. There is no second approval.
 4. To roll back, run the same workflow with the variant id, choose
    `rollback` and leave the tag blank. The previous release goes live
    without a rebuild.

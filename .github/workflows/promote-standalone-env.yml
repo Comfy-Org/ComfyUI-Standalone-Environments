@@ -8,7 +8,7 @@ on:
         description: Variant id from .github/build-variants.yml
         required: true
       operation:
-        description: Promote after manual QA or roll back to the previous bundle
+        description: Publish immediately after manual QA or roll back to the previous bundle
         type: choice
         options:
           - promote
@@ -52,7 +52,6 @@ jobs:
   publish:
     name: "${{ inputs.variant }} to ${{ fromJSON(needs.prepare.outputs.change || '{}').tag }}"
     needs: prepare
-    environment: standalone-production
     runs-on: ubuntu-latest
     concurrency:
       group: publish-standalone-env-metadata
