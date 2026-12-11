@@ -281,7 +281,9 @@ class WorkflowParity(unittest.TestCase):
                        for (start, vid), end in zip(starts, ends)}
 
     def test_build_matrix_comes_from_the_variants_file(self):
-        self.assertIn('".github/build-variants.yml"', self.text)
+        planner = Path(__file__).with_name("bundle_release.py").read_text(encoding="utf-8")
+        self.assertIn("python scripts/bundle_release.py plan", self.text)
+        self.assertIn('".github/build-variants.yml"', planner)
         self.assertIn("include: ${{ fromJSON(needs.plan.outputs.include) }}", self.text)
 
     def test_python_and_pbs_defaults_match(self):

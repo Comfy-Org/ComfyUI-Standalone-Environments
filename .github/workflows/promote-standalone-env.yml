@@ -1,0 +1,115 @@
+name: Promote Standalone Environment
+run-name: "${{ inputs.operation }} ${{ inputs.variant }} ${{ inputs.tag }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: Variant id from .github/build-variants.yml
+        required: true
+      operation:
+        type: choice
+        options:
+          - promote
+          - rollback
+        required: true
+      tag:
+        description: Staged bundle tag to promote (leave empty for rollback)
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  VARIANT: ${{ inputs.variant }}
+  OPERATION: ${{ inputs.operation }}
+  RELEASE_TAG: ${{ inputs.tag }}
+
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      change: ${{ steps.target.outputs.change }}
+      runner: ${{ steps.target.outputs.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: python -m pip install boto3==1.40.76
+      - name: Check reviewers and resolve target
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          GPU_RUNNERS: ${{ vars.STANDALONE_GPU_RUNNERS }}
+        run: python scripts/bundle_release.py prepare
+
+  gpu:
+    needs: prepare
+    if: needs.prepare.outputs.runner != ''
+    runs-on: [self-hosted, "${{ needs.prepare.outputs.runner }}"]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check CUDA and generate an image with the staged bundle
+        env:
+          ARCHIVE: https://desktop-assets.comfy.org/standalone-environments/${{ fromJSON(needs.prepare.outputs.change).key }}
+          SHA256: ${{ fromJSON(needs.prepare.outputs.change).sha256 }}
+        shell: bash
+        run: python scripts/smoke_bundle.py "$ARCHIVE" --gpu-sha256 "$SHA256"
+
+  publish:
+    name: "${{ inputs.variant }} to ${{ fromJSON(needs.prepare.outputs.change || '{}').tag }}"
+    needs: [prepare, gpu]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      (needs.prepare.outputs.runner == '' || needs.gpu.result == 'success')
+    environment: standalone-production
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-standalone-env-metadata
+      queue: max
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: python -m pip install boto3==1.40.76
+      - name: Recheck approved change and update both Desktop catalogs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          APPROVED_CHANGE: ${{ needs.prepare.outputs.change }}
+        run: python scripts/bundle_release.py publish
+
+  notify:
+    needs: [prepare, gpu, publish]
+    if: always() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Report deployment result
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          MESSAGE: >-
+            ${{ inputs.operation }} ${{ inputs.variant }} ${{ fromJSON(needs.prepare.outputs.change || '{}').tag || inputs.tag }}:
+            preflight ${{ needs.prepare.result }}, GPU smoke ${{ needs.gpu.result }},
+            publish ${{ needs.publish.result }}
+        run: python scripts/notify_bundle.py

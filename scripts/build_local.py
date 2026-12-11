@@ -32,11 +32,13 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
 from build_opencv_arm64 import build as build_opencv_wheels
+from smoke_bundle import find_7z, smoke
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -109,7 +111,7 @@ def variant_python_version(variant):
 
 
 def is_safe_tag(tag):
-    return bool(SAFE_SEGMENT.match(tag)) and ".." not in tag
+    return bool(SAFE_SEGMENT.fullmatch(tag)) and ".." not in tag
 
 
 def build_number_from_tag(tag):
@@ -245,7 +247,7 @@ def site_packages_dir(env):
     return next((env / "lib").glob("python*/site-packages"))
 
 
-def strip_environment(work):
+def strip_environment(work, variant):
     """The workflow's 'Strip unnecessary files' step: dev-only payload that
     the app never needs at runtime."""
     env = work / "standalone-env"
@@ -262,14 +264,9 @@ def strip_environment(work):
         shutil.rmtree(cache, ignore_errors=True)
     for pyc in env.rglob("*.pyc"):
         pyc.unlink(missing_ok=True)
-    # Debug-symbol stripping (CI does this on linux/mac) only trims size;
-    # skip silently when binutils' strip is unavailable.
-    if HOST_OS != "win" and shutil.which("strip"):
+    if HOST_OS == "linux" and VARIANTS[variant] != "requirements-amd.txt" and shutil.which("strip"):
         subprocess.run(f'find "{env}" -name "*.so" -exec strip --strip-debug {{}} + 2>/dev/null',
                        shell=True, check=False)
-        if HOST_OS == "mac":
-            subprocess.run(f'find "{env}" -name "*.dylib" -exec strip -x {{}} + 2>/dev/null',
-                           shell=True, check=False)
 
 
 def smoke_test(work, variant):
@@ -301,14 +298,6 @@ def introspect_versions(work, uv_bin):
     }
 
 
-def find_7z():
-    for candidate in ["7z", "7za", r"C:\Program Files\7-Zip\7z.exe"]:
-        found = shutil.which(candidate) or (candidate if Path(candidate).is_file() else None)
-        if found:
-            return found
-    raise SystemExit("7z not found on PATH (install 7-Zip / p7zip)")
-
-
 def package(work, variant, tag, vendor_req_name, out_dir):
     filename = archive_filename(variant, tag)
     # The vendor requirements file rides inside the archive like in CI.
@@ -323,6 +312,30 @@ def package(work, variant, tag, vendor_req_name, out_dir):
     shutil.move(str(work / filename), dest / filename)
     shutil.copy2(work / "manifest.json", dest / "manifest.json")
     return dest / filename
+
+
+def check_torch_pins(requirements, versions):
+    for name in ("torch", "torchvision", "torchaudio"):
+        pin = re.search(rf"^{name}(?:\[.*?\])?==(\S+)$", requirements, re.MULTILINE)
+        if not pin or versions[name] != pin.group(1):
+            raise ValueError(f"{name} {versions[name]} does not match the pinned requirements")
+
+
+def write_manifest(work, variant, tag, ref):
+    vendor_req_name = VARIANTS[variant]
+    uv_bin = work / "standalone-env" / ("uv.exe" if HOST_OS == "win" else "bin/uv")
+    commit = run(["git", "-C", str(work / "ComfyUI"), "rev-parse", "HEAD"],
+                 capture_output=True, text=True).stdout.strip()
+    versions = introspect_versions(work, uv_bin)
+    req_contents = {
+        "vendor": (REPO_ROOT / vendor_req_name).read_text(encoding="utf-8").strip(),
+        "comfyui": (work / "ComfyUI" / "requirements.txt").read_text(encoding="utf-8").strip(),
+        "manager": (work / "ComfyUI" / "manager_requirements.txt").read_text(encoding="utf-8").strip(),
+    }
+    check_torch_pins(req_contents["vendor"], versions)
+    manifest = build_manifest(variant, tag, ref, commit, versions,
+                              vendor_req_name, req_contents)
+    (work / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
 
 def main():
@@ -367,23 +380,14 @@ def main():
     fetch_python_standalone(work, args.variant, variant_python_version(args.variant))
     clone_comfyui(work, ref)
     install_requirements(work, args.variant, vendor_req_name)
-    uv_bin = bundle_uv(work, args.variant)
-    strip_environment(work)
+    bundle_uv(work, args.variant)
+    strip_environment(work, args.variant)
     smoke_test(work, args.variant)
 
-    commit = run(["git", "-C", str(work / "ComfyUI"), "rev-parse", "HEAD"],
-                 capture_output=True, text=True).stdout.strip()
-    versions = introspect_versions(work, uv_bin)
-    req_contents = {
-        "vendor": (REPO_ROOT / vendor_req_name).read_text(encoding="utf-8").strip(),
-        "comfyui": (work / "ComfyUI" / "requirements.txt").read_text(encoding="utf-8").strip(),
-        "manager": (work / "ComfyUI" / "manager_requirements.txt").read_text(encoding="utf-8").strip(),
-    }
-    manifest = build_manifest(args.variant, tag, ref, commit, versions,
-                              vendor_req_name, req_contents)
-    (work / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-
+    write_manifest(work, args.variant, tag, ref)
     archive = package(work, args.variant, tag, vendor_req_name, args.out_dir)
+    with tempfile.TemporaryDirectory() as tmp:
+        smoke(archive, Path(tmp))
     print(f"\nBuilt: {archive} ({archive.stat().st_size} bytes)")
     print(f"Work dir kept for inspection: {work}")
     print(f"Serve it: python scripts/serve_local.py --root {args.out_dir}")

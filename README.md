@@ -37,25 +37,81 @@ editing this file - no app release needed.
   in the refresh script; old app versions ignore the nightly kind
   entirely.
 
-## Building some of the variants
+## Stable standalone bundles
 
-The `Build Standalone Environment` workflow builds every variant in
-`.github/build-variants.yml`. To build only some of them, run it with the
-`variants` input set to their ids, comma- or space-separated:
+Every six hours, **Build Standalone Environment** checks the latest
+published stable ComfyUI release against each variant’s `comfyui_version`
+in R2’s `latest.json`. It skips variants already live or staged for that
+release. A failed variant retries on the next check. Successful variants
+can be promoted independently. Scheduled builds never create a GitHub
+release or push a tag.
 
-```powershell
-gh workflow run build-standalone-env.yml -f variants=beta-win-nvidia-arm64
+Every build checks the installed torch, torchvision and torchaudio versions
+against the hand-maintained vendor requirements. It extracts the finished
+archive into a clean directory, launches ComfyUI with the bundled Python
+and `--cpu`, checks `/system_stats`, and runs an image workflow through
+`/prompt`. The test requires successful execution and a saved PNG.
+
+A passing build uploads the archive and manifest under
+`standalone-environments/<variant>/<tag>/` in R2. It writes
+`candidate.json` last, with the archive digest and the live tag it would
+replace. Staging never edits either Desktop catalog.
+
+### Promote or roll back one variant
+
+Run **Promote Standalone Environment** on `main`. Choose `promote` and
+enter the variant and staged tag from the build summary. For rollback,
+choose `rollback` and enter only the variant. Both operations require
+approval in `standalone-production`.
+
+```sh
+gh workflow run promote-standalone-env.yml -f variant=win-nvidia -f operation=promote -f tag=v0.48.0-env2
+gh workflow run promote-standalone-env.yml -f variant=win-nvidia -f operation=rollback
 ```
 
-An id that is not in the file fails the run before anything builds. The
-publish step merges the new releases into `latest.json` and into each built
-vendor's `releases.json`, and into the release's `manifests.json` when
-`release_tag` names a release that already exists, so the variants you
-didn't build keep their current releases. Publishes queue behind each
-other, so partial runs started back to back don't overwrite each other's
-metadata. Tag pushes always build every variant, so leave a
-partial run's draft GitHub release unpublished: publishing it pushes the
-tag, which starts a build of every variant.
+The workflow rechecks the live tag after approval and serializes catalog
+updates. It moves both `latest.json` and the first entry of the variant’s
+`releases.json`, which Desktop uses for installs. Rollback removes the
+withdrawn entry from the list and restores its predecessor. All archives
+remain in R2. A rolled-back candidate stays staged so the schedule leaves
+it alone. Use a new manual build for a fix.
+
+### Configure the repository
+
+- Create the GitHub environment `standalone-production` with required
+  reviewers and restrict deployments to `main`. Promotion and rollback
+  fail if the environment or its reviewers are missing.
+- Set `SLACK_WEBHOOK_URL` as an incoming webhook secret for build, smoke
+  test and deployment results. Without it, check the Actions run summaries.
+- For optional CUDA testing, set the repository variable
+  `STANDALONE_GPU_RUNNERS` to a JSON map of variant ids to matching
+  self-hosted runner labels, for example
+  `{"win-nvidia":"nvidia-x64","beta-win-nvidia-arm64":"proart"}`.
+  Use isolated runners with Python 3.11+, Bash, curl, 7-Zip and an
+  absolute path to a local SD 1.5 checkpoint in `COMFY_SMOKE_CHECKPOINT`.
+  Before approval, each configured promotion downloads the staged archive,
+  verifies its SHA-256, checks for CUDA and runs a two-step generation.
+  Rollback uses the previous approved archive and skips GPU testing.
+
+### Manual builds and hotfixes
+
+Run **Build Standalone Environment** with an optional `comfyui_ref`
+(branch or tag) and comma- or space-separated `variants` from
+`.github/build-variants.yml`. Leave `variants` empty to build all.
+Unknown ids fail before any build starts.
+
+```sh
+gh workflow run build-standalone-env.yml -f comfyui_ref=v0.48.0 -f variants=beta-win-nvidia-arm64
+```
+
+A manual dispatch forces a fresh build even if that version was staged
+or promoted before. Leave `release_tag` empty for the next free
+`vX.Y.Z-envN` tag. For a branch with a slash, supply a path-safe tag.
+Existing variant/tag directories are never overwritten.
+
+Manual builds and tag pushes also upload GitHub draft release assets.
+Keep drafts unpublished. Publishing a draft pushes a tag and triggers
+a full build. These builds use the same R2 approval process.
 
 ## Building and testing environments locally (no publishing)
 
@@ -68,8 +124,8 @@ Prerequisites: Python 3, `git`, 7-Zip (`7z` on PATH, or the default
 Windows install location), network access, and tens of GB of free disk.
 Only variants matching the host OS can be built (pip resolves wheels for
 the running platform) - for other platforms, run the workflow via
-`workflow_dispatch` on a fork without R2 secrets, which skips every
-publish step and leaves the archives on the draft GitHub release.
+`workflow_dispatch` on a fork without R2 secrets, which skips staging
+and leaves the archives on the draft GitHub release.
 
 ```powershell
 # 1. Build a variant (output lands in dist/<variant>/<tag>/)
