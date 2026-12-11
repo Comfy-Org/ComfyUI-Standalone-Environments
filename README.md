@@ -46,52 +46,73 @@ release. A failed variant retries on the next check. Successful variants
 can be promoted independently. Scheduled builds never create a GitHub
 release or push a tag.
 
-Every build checks the installed torch, torchvision and torchaudio versions
-against the hand-maintained vendor requirements. It extracts the finished
-archive into a clean directory, launches ComfyUI with the bundled Python
-and `--cpu`, checks `/system_stats`, and runs an image workflow through
-`/prompt`. The test requires successful execution and a saved PNG.
-
-A passing build uploads the archive and manifest under
+Each successful job stages the archive and manifest under
 `standalone-environments/<variant>/<tag>/` in R2. It writes
 `candidate.json` last, with the archive digest and the live tag it would
-replace. Staging never edits either Desktop catalog.
+replace. The workflow leaves both Desktop catalogs unchanged. It does
+not launch ComfyUI or run automated QA on the bundle.
 
-### Promote or roll back one variant
+### Manual QA and promotion
 
-Run **Promote Standalone Environment** on `main`. Choose `promote` and
-enter the variant and staged tag from the build summary. For rollback,
-choose `rollback` and enter only the variant. Both operations require
-approval in `standalone-production`.
+1. Open the QA reminder in Slack or the build summary in GitHub Actions.
+   It lists the staged downloads, any missing variants and changes to torch.
+2. Download your variant on the target machine and extract it into a fresh
+   directory. Launch it from that directory with
+   `.\standalone-env\python.exe -s .\ComfyUI\main.py` on Windows or
+   `./standalone-env/bin/python3 -s ComfyUI/main.py` on macOS or Linux.
+   Use `--cpu` for the CPU variant. Confirm the expected device and version
+   and try a representative workflow. Leave the candidate staged if QA fails.
+3. After QA, follow the Slack link to
+   [Promote Standalone Environment](https://github.com/Comfy-Org/ComfyUI-Standalone-Environments/actions/workflows/promote-standalone-env.yml).
+   Select **Run workflow** on `main`. Enter the variant id, choose
+   `promote`, paste the exact bundle tag from the reminder and run it.
+   Dispatching the workflow signs off on QA for that variant. The job
+   honors any rules configured on the `standalone-production` environment.
+4. To roll back, run the same workflow with the variant id, choose
+   `rollback` and leave the tag blank. The previous release goes live
+   without a rebuild.
+
+You can also promote or roll back a Windows NVIDIA bundle from the CLI.
 
 ```sh
 gh workflow run promote-standalone-env.yml -f variant=win-nvidia -f operation=promote -f tag=v0.48.0-env2
 gh workflow run promote-standalone-env.yml -f variant=win-nvidia -f operation=rollback
 ```
 
-The workflow rechecks the live tag after approval and serializes catalog
-updates. It moves both `latest.json` and the first entry of the variant’s
-`releases.json`, which Desktop uses for installs. Rollback removes the
-withdrawn entry from the list and restores its predecessor. All archives
-remain in R2. A rolled-back candidate stays staged so the schedule leaves
-it alone. Use a new manual build for a fix.
+The workflow serializes catalog writes and rejects candidates whose
+previous tag no longer matches the live one. It updates both `latest.json`
+and the first entry of the variant’s `releases.json`, which Desktop uses
+for installs. Rollback removes the withdrawn entry from the list. R2 keeps
+the archives. Use a manual build for a replacement.
 
-### Configure the repository
+### Torch upgrades and holds
 
-- Create the GitHub environment `standalone-production` with required
-  reviewers and restrict deployments to `main`. Promotion and rollback
-  fail if the environment or its reviewers are missing.
-- Set `SLACK_WEBHOOK_URL` as an incoming webhook secret for build, smoke
-  test and deployment results. Without it, check the Actions run summaries.
-- For optional CUDA testing, set the repository variable
-  `STANDALONE_GPU_RUNNERS` to a JSON map of variant ids to matching
-  self-hosted runner labels, for example
-  `{"win-nvidia":"nvidia-x64","beta-win-nvidia-arm64":"proart"}`.
-  Use isolated runners with Python 3.11+, Bash, curl, 7-Zip and an
-  absolute path to a local SD 1.5 checkpoint in `COMFY_SMOKE_CHECKPOINT`.
-  Before approval, each configured promotion downloads the staged archive,
-  verifies its SHA-256, checks for CUDA and runs a two-step generation.
-  Rollback uses the previous approved archive and skips GPU testing.
+Each new build resolves stable torch, torchvision and torchaudio together
+with ComfyUI and Manager. CI uses the versions in the variant’s current
+live bundle as additional minimums. Local builds use the checked-in
+minimums. The resolver prefers the vendor index and requires the wheels
+to match CUDA 13.0, XPU, CPU, ROCm 7.14.x or macOS as applicable. It
+passes the exact resolved versions to pip and records the installed
+versions in the manifest. A conflict fails that variant and leaves the
+live catalog alone. A torch release alone does not trigger a rebuild.
+
+Use the package specifiers in the variant’s `requirements-*.txt` file.
+
+- `torch>=2.12.1` allows compatible upgrades.
+- `torch==2.14.1+cu130` holds a specific CUDA wheel. Use exact versions
+  for all three packages to freeze the entire stack. Preserve any
+  `[device-all]` extras on AMD. Change back to `>=` with the public
+  version number to resume upgrades.
+- Windows ARM64 keeps the three exact NVIDIA wheels in
+  `requirements-nvidia-arm64.txt`, including `torch==2.15.0+cu135`.
+
+### Slack reminders
+
+Set the repository secret `SLACK_WEBHOOK_URL` to the incoming webhook for
+the QA channel. One message goes out after the build matrix finishes,
+including partial failures. Checks with nothing to build stay quiet.
+Promotion and rollback also report their results. Without a webhook,
+the same information is available in the Actions run summary.
 
 ### Manual builds and hotfixes
 
@@ -111,7 +132,7 @@ Existing variant/tag directories are never overwritten.
 
 Manual builds and tag pushes also upload GitHub draft release assets.
 Keep drafts unpublished. Publishing a draft pushes a tag and triggers
-a full build. These builds use the same R2 approval process.
+a full build. These builds use the same manual promotion process.
 
 ## Building and testing environments locally (no publishing)
 

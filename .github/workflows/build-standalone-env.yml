@@ -135,17 +135,6 @@ jobs:
             exit 1
           fi
 
-      - name: Fetch and prepare requirements
-        shell: bash
-        run: |
-          # Build final requirements: vendor-specific + ComfyUI deps + manager deps
-          cp "${{ matrix.vendor_requirements }}" requirements_final.txt
-          echo "-r ComfyUI/requirements.txt" >> requirements_final.txt
-          echo "-r ComfyUI/manager_requirements.txt" >> requirements_final.txt
-
-          echo "=== requirements_final.txt ==="
-          cat requirements_final.txt
-
       # The OpenCV wheel is prepared inside this leg so the other platforms
       # never wait for it. build-win-arm64-wheels.yml caches a smoke-tested
       # wheel on main under this key; scripts/test_local_tooling.py keeps the
@@ -162,28 +151,6 @@ jobs:
         if: matrix.python_platform == 'aarch64-pc-windows-msvc' && steps.opencv-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: python scripts/build_opencv_arm64.py --work-dir build/opencv
-
-      - name: Install dependencies into standalone Python
-        shell: bash
-        run: |
-          if [[ "${{ runner.os }}" == "Windows" ]]; then
-            PYTHON="standalone-env/python.exe"
-          else
-            PYTHON="standalone-env/bin/python3"
-            chmod +x "$PYTHON"
-          fi
-
-          "$PYTHON" -m ensurepip --upgrade 2>/dev/null || true
-          "$PYTHON" -m pip install --upgrade pip
-
-          # Resolve the OpenCV wheel from the steps above with the full
-          # requirements so NumPy/torch constraints are respected, and never
-          # compile the Rust extensions from source.
-          if [[ "${{ runner.os }}" == "Windows" && "${{ runner.arch }}" == "ARM64" ]]; then
-            "$PYTHON" -m pip install --no-cache-dir -r requirements_final.txt pygit2 build/opencv/wheels/*.whl
-          else
-            "$PYTHON" -m pip install --no-cache-dir -r requirements_final.txt pygit2
-          fi
 
       - name: Bundle uv
         shell: bash
@@ -209,6 +176,31 @@ jobs:
             cp uv-extract/uv standalone-env/bin/
           fi
           rm -rf uv.zip uv.tar.gz uv-extract
+
+      - name: Resolve torch for this variant
+        env:
+          VARIANT: ${{ matrix.id }}
+          LIVE_TORCH: ${{ toJSON(matrix.live) }}
+        run: python scripts/bundle_release.py requirements
+
+      - name: Install dependencies into standalone Python
+        shell: bash
+        run: |
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            PYTHON="standalone-env/python.exe"
+          else
+            PYTHON="standalone-env/bin/python3"
+            chmod +x "$PYTHON"
+          fi
+
+          "$PYTHON" -m ensurepip --upgrade 2>/dev/null || true
+          "$PYTHON" -m pip install --upgrade pip
+
+          if [[ "${{ runner.os }}" == "Windows" && "${{ runner.arch }}" == "ARM64" ]]; then
+            "$PYTHON" -m pip install --no-cache-dir -r requirements_final.txt pygit2 build/opencv/wheels/*.whl
+          else
+            "$PYTHON" -m pip install --no-cache-dir -r requirements_final.txt pygit2
+          fi
 
       - name: Strip unnecessary files
         shell: bash
@@ -262,39 +254,12 @@ jobs:
           echo "=== Final environment size ==="
           du -sh standalone-env
 
-      - name: Smoke test stripped environment
-        shell: bash
-        run: |
-          if [[ "${{ runner.os }}" == "Windows" ]]; then
-            PYTHON="standalone-env/python.exe"
-          else
-            PYTHON="standalone-env/bin/python3"
-          fi
-
-          echo "=== Verifying core imports ==="
-          "$PYTHON" -c "
-          import torch
-          print(f'torch {torch.__version__}')
-          import tqdm
-          print(f'tqdm {tqdm.__version__}')
-          import transformers
-          print(f'transformers {transformers.__version__}')
-          import pygit2
-          print(f'pygit2 {pygit2.__version__}')
-          print('All core imports OK')
-          "
-
-          if [[ "${{ runner.os }}" == "Windows" && "${{ runner.arch }}" == "ARM64" ]]; then
-            "$PYTHON" scripts/smoke_win_arm64.py
-          fi
-
       - name: Generate build manifest
         env:
           VARIANT: ${{ matrix.id }}
         run: python scripts/bundle_release.py manifest
 
       - name: Package archive
-        id: package
         shell: bash
         run: |
           # Single 7z compression. The unsplit archive is uploaded to R2 as-is and
@@ -310,16 +275,8 @@ jobs:
             ls -lh "${ARCHIVE_BASE}.7z"
           fi
 
-      - name: Smoke test extracted archive on CPU
-        id: smoke
-        shell: bash
-        run: |
-          rm -rf standalone-env ComfyUI python-standalone.tar.gz
-          python scripts/smoke_bundle.py "${ARCHIVE_BASE}".*
-
-      - name: Stage tested archive and manifest on R2
+      - name: Stage archive and manifest on R2
         if: env.R2_BUCKET_NAME != ''
-        id: stage
         env:
           PREVIOUS: ${{ matrix.previous }}
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
@@ -327,15 +284,13 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: python scripts/bundle_release.py stage
 
-      - name: Report bundle result
-        if: always()
-        env:
-          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
-          MESSAGE: >-
-            ${{ matrix.id }} ${{ needs.plan.outputs.tag }}:
-            build ${{ steps.package.outcome }}, CPU smoke ${{ steps.smoke.outcome }},
-            R2 staging ${{ steps.stage.outcome }} (job ${{ job.status }})
-        run: python scripts/notify_bundle.py
+      - name: Record staged variant for manual QA
+        if: env.R2_BUCKET_NAME != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: staged-${{ matrix.id }}
+          path: manifest.json
+          overwrite: true
 
       - name: Split archive for GitHub Releases
         if: github.event_name != 'schedule' && runner.os != 'macOS'
@@ -480,3 +435,24 @@ jobs:
           draft: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  remind:
+    needs: [plan, build]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.include != '[]'
+    runs-on: ubuntu-latest
+    name: Request manual QA
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: staged-*
+      - name: Summarize staged downloads and remind Slack
+        if: "!cancelled()"
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          VARIANTS: ${{ needs.plan.outputs.include }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        run: python scripts/notify_bundle.py

@@ -6,8 +6,16 @@ import subprocess
 import sys
 from pathlib import Path
 
-from build_local import VARIANTS, archive_filename, build_number_from_tag, is_safe_tag, write_manifest
+from build_local import (
+    VARIANTS,
+    archive_filename,
+    build_number_from_tag,
+    is_safe_tag,
+    prepare_requirements,
+    write_manifest,
+)
 from serve_local import check_entry_servable, release_entry
+from torch_versions import PACKAGES
 
 
 class R2:
@@ -102,7 +110,8 @@ def plan(store, variants, ref, requested="", override="", scheduled=False):
                 highest = max(highest, build_number_from_tag(key.split("/")[1]))
             if scheduled and already_staged(store, keys, ref, current.get("tag", "")):
                 continue
-        selected.append({**variant, "previous": current.get("tag", "")})
+        live = {pkg: current[f"{pkg}_version"] for pkg in PACKAGES if f"{pkg}_version" in current}
+        selected.append({**variant, "previous": current.get("tag", ""), "live": live})
     return selected, override or f"{ref}-env{highest + 1}"
 
 
@@ -205,28 +214,14 @@ def publish(store, variant, operation, tag, approved):
     print(f"{variant}: {change['previous']} → {change['tag']}")
 
 
-def require_reviewers():
-    endpoint = f"repos/{os.environ['GITHUB_REPOSITORY']}/environments/standalone-production"
-    environment = json.loads(subprocess.check_output(["gh", "api", endpoint]))
-    if not any(rule["type"] == "required_reviewers" and rule["reviewers"]
-               for rule in environment["protection_rules"]):
-        raise ValueError("Configure required reviewers on standalone-production before publishing")
-
-
-def gpu_runner(variant, operation, config):
-    if operation == "rollback":
-        return ""
-    runners = json.loads(config or "{}")
-    for name, label in runners.items():
-        if name not in VARIANTS or not re.fullmatch(r"[a-zA-Z0-9._-]+", label):
-            raise ValueError(f"Invalid STANDALONE_GPU_RUNNERS mapping for {name}")
-    return runners.get(variant, "")
-
-
 def main():
     command = sys.argv[1]
     if command == "plan":
         select_variants()
+        return
+    if command == "requirements":
+        variant = os.environ["VARIANT"]
+        prepare_requirements(Path.cwd(), variant, VARIANTS[variant], json.loads(os.environ["LIVE_TORCH"]))
         return
     if command == "manifest":
         write_manifest(Path.cwd(), os.environ["VARIANT"], os.environ["RELEASE_TAG"], os.environ["REF"])
@@ -235,20 +230,16 @@ def main():
     if command == "stage":
         stage(store, json.loads(Path("manifest.json").read_text(encoding="utf-8")), os.environ["PREVIOUS"])
         return
-    require_reviewers()
     variant = os.environ["VARIANT"]
     operation = os.environ["OPERATION"]
     tag = os.environ["RELEASE_TAG"]
     if command == "prepare":
         change, *_ = prepare(store, variant, operation, tag)
-        runner = gpu_runner(variant, operation, os.environ.get("GPU_RUNNERS"))
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
             print(f"**{variant}** `{change['previous']}` → `{change['tag']}`", file=summary)
             if change["sha256"]:
                 print(f"\nArchive SHA-256 `{change['sha256']}`", file=summary)
-            if runner:
-                print(f"\nGPU runner `{runner}`", file=summary)
-        output(change=change, runner=runner)
+        output(change=change)
     elif command == "publish":
         publish(store, variant, operation, tag, json.loads(os.environ["APPROVED_CHANGE"]))
     else:

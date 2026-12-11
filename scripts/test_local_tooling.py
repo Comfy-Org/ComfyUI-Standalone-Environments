@@ -148,6 +148,7 @@ class WindowsArm64NativeDependencies(unittest.TestCase):
             with patch.object(build_local, "HOST_OS", "win"), \
                     patch.object(build_local.subprocess, "run"), \
                     patch.object(build_local, "run") as run, \
+                    patch.object(build_local, "resolve_torch", return_value=""), \
                     patch.object(build_local, "build_opencv_wheels") as build:
                 build_local.install_requirements(Path(tmp), "win-nvidia", "requirements-nvidia.txt")
             build.assert_not_called()

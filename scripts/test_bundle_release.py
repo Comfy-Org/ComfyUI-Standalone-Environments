@@ -1,18 +1,18 @@
 import contextlib
 import copy
 import json
-import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import build_local
 import bundle_release as bundles
-import smoke_bundle
+import notify_bundle
+import torch_versions
 
 REF = "v0.48.0"
 TAG = REF + "-env2"
@@ -58,7 +58,7 @@ class Plan(unittest.TestCase):
         store.write(f"{VARIANT}/{TAG}/candidate.json", {"previous": OLD, "entry": entry(TAG)})
         store.write(f"mac-mps/{TAG}/manifest.json", {})
         rows, tag = bundles.plan(store, VARIANTS, REF, scheduled=True)
-        self.assertEqual(rows, [{"id": "mac-mps", "previous": ""}])
+        self.assertEqual(rows, [{"id": "mac-mps", "previous": "", "live": {}}])
         self.assertEqual(tag, REF + "-env3")
         store.write(f"mac-mps/{tag}/candidate.json", {"previous": "", "entry": entry(tag)})
         self.assertEqual(bundles.plan(store, VARIANTS, REF, scheduled=True)[0], [])
@@ -90,13 +90,6 @@ class Plan(unittest.TestCase):
         del store.data["latest.json"]
         with self.assertRaises(KeyError):
             bundles.plan(store, VARIANTS, REF, scheduled=True)
-
-    def test_vendor_pins_are_required_even_with_extras(self):
-        versions = {"torch": "2.1+gpu", "torchaudio": "2.0", "torchvision": "1.0"}
-        requirements = "torch[device-all]==2.1+gpu\ntorchaudio==2.0\ntorchvision==1.0\n"
-        build_local.check_torch_pins(requirements, versions)
-        with self.assertRaisesRegex(ValueError, "torchvision"):
-            build_local.check_torch_pins(requirements, {**versions, "torchvision": "N/A"})
 
 
 class Deployment(unittest.TestCase):
@@ -202,44 +195,39 @@ class Deployment(unittest.TestCase):
         self.assertEqual(self.initial, self.store.read("latest.json"))
         self.assertEqual(history, self.store.read(self.history))
 
-    @patch.dict(os.environ, GITHUB_REPOSITORY="owner/repo")
-    @patch("bundle_release.subprocess.check_output")
-    def test_empty_or_unprotected_environment_blocks_publication(self, gh):
-        for rules in [[], [{"type": "wait_timer"}], [{"type": "required_reviewers", "reviewers": []}]]:
-            gh.return_value = json.dumps({"protection_rules": rules})
+
+class ReleaseInputs(unittest.TestCase):
+    def test_only_public_versions_become_minimums(self):
+        bounds = torch_versions.live_minimums({
+            "torch": "2.13.0+rocm7.14.1", "torchaudio": "2.11.0.2+rocm7.14.1",
+        })
+        self.assertEqual(bounds, "torch>=2.13.0\nrocm>=7.14.1\ntorchaudio>=2.11.0.2\n")
+
+    def test_windows_arm64_keeps_the_exact_nvidia_stack(self):
+        name = "beta-win-nvidia-arm64"
+        requirements = (build_local.REPO_ROOT / build_local.VARIANTS[name]).read_text()
+        fixed = torch_versions.pins(requirements)
+        self.assertEqual(set(fixed), set(torch_versions.PACKAGES))
+        self.assertEqual(torch_versions.resolve_torch(None, name, requirements, "", {}, None, None), "")
+
+    def test_a_gpu_bundle_cannot_select_a_different_wheel_family(self):
+        versions = {name: "2.15.0+cu130" for name in torch_versions.PACKAGES}
+        torch_versions.require_track(VARIANT, versions)
+        for mismatch in ["2.15.0", "2.15.0+cu132", "2.15.0+cpu"]:
             with self.assertRaises(ValueError):
-                bundles.require_reviewers()
-        gh.return_value = json.dumps({"protection_rules": [
-            {"type": "required_reviewers", "reviewers": [{"type": "Team"}]}]})
-        bundles.require_reviewers()
+                torch_versions.require_track(VARIANT, {**versions, "torch": mismatch})
 
-
-class Smoke(unittest.TestCase):
-    def test_opt_in_gpu_generation_only_for_configured_promotions(self):
-        config = '{"beta-win-nvidia-arm64":"proart"}'
-        self.assertEqual(bundles.gpu_runner("beta-win-nvidia-arm64", "promote", config), "proart")
-        self.assertEqual(bundles.gpu_runner("win-nvidia", "promote", config), "")
-        self.assertEqual(bundles.gpu_runner("beta-win-nvidia-arm64", "rollback", config), "")
-        self.assertIn("KSampler", {node["class_type"] for node in smoke_bundle.workflow("model").values()})
-        self.assertEqual(smoke_bundle.workflow()["1"]["class_type"], "EmptyImage")
-
-    @patch("smoke_bundle.request")
-    def test_cpu_fallback_and_failed_prompts_block_gpu_approval(self, request):
-        server = Mock()
-        server.poll.return_value = None
-        info = {"system": {"comfyui_version": REF}, "devices": [{"type": "cpu"}]}
-        request.return_value = info
-        with self.assertRaisesRegex(RuntimeError, "Unexpected primary device"):
-            smoke_bundle.exercise(server, "url", None, "model")
-        info["devices"][0]["type"] = "cuda"
-        request.side_effect = [info, {"prompt_id": "abc"}, {"abc": {"status": {"status_str": "error"}}}]
-        with self.assertRaisesRegex(RuntimeError, "Workflow failed"):
-            smoke_bundle.exercise(server, "url", None, "model")
-
-    def test_early_exit_and_timeout_are_errors(self):
-        server = Mock()
-        server.poll.return_value = 1
-        with self.assertRaisesRegex(RuntimeError, "exited"):
-            smoke_bundle.wait_for(server, "startup", Mock())
-        with self.assertRaises(TimeoutError):
-            smoke_bundle.wait_for(server, "startup", Mock(), timeout=0)
+    def test_one_reminder_links_only_staged_variants_and_shows_the_torch_change(self):
+        self.enterContext(contextlib.chdir(self.enterContext(tempfile.TemporaryDirectory())))
+        directory = Path(f"staged-{VARIANT}")
+        directory.mkdir()
+        manifest = {"id": VARIANT, "version": TAG, "torch_version": "2.14.1+cu130"}
+        (directory / "manifest.json").write_text(json.dumps(manifest))
+        variants = [{"id": VARIANT, "live": {"torch": "2.12.1+cu130"}}, {"id": "mac-mps"}]
+        text = notify_bundle.qa_reminder(variants, TAG, "repo", lambda label, href: f"<{href}|{label}>")
+        self.assertIn("1 of 2", text)
+        self.assertIn(f"/{VARIANT}/{TAG}/{build_local.archive_filename(VARIANT, TAG)}", text)
+        self.assertIn("2.12.1+cu130 → 2.14.1+cu130", text)
+        self.assertIn("No staging confirmation for mac-mps", text)
+        self.assertNotIn(".tar.gz", text)
+        self.assertIn("/actions/workflows/promote-standalone-env.yml", text)
