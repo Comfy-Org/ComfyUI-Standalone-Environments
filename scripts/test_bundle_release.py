@@ -1,11 +1,12 @@
 import contextlib
 import copy
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -194,6 +195,78 @@ class Deployment(unittest.TestCase):
             self.promote()
         self.assertEqual(self.initial, self.store.read("latest.json"))
         self.assertEqual(history, self.store.read(self.history))
+
+
+class ScheduledReminders(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(contextlib.chdir(self.enterContext(tempfile.TemporaryDirectory())))
+        self.enterContext(patch.dict(os.environ, {
+            "GITHUB_SERVER_URL": "https://github.com",
+            "GITHUB_REPOSITORY": "org/repo",
+            "GITHUB_EVENT_NAME": "schedule",
+            "GITHUB_RUN_ID": "1",
+            "GITHUB_STEP_SUMMARY": "summary.md",
+            "SLACK_WEBHOOK_URL": "https://example.com/webhook",
+            "VARIANTS": json.dumps([{"id": VARIANT, "live": {}}]),
+            "RELEASE_TAG": TAG,
+            "MESSAGE": "",
+        }))
+        self.clock = self.enterContext(patch("notify_bundle.time.time", return_value=1800000000))
+        self.post = self.enterContext(patch("notify_bundle.post_slack"))
+
+    def test_planning_and_build_failures_share_one_72_hour_interval(self):
+        notify_bundle.main()
+        self.post.assert_called_once()
+        self.clock.return_value += 72 * 3600 - 1
+        os.environ["MESSAGE"] = "Standalone bundle planning failed"
+        notify_bundle.main()
+        self.post.assert_called_once()
+        self.assertIn(os.environ["MESSAGE"], Path("summary.md").read_text())
+        self.clock.return_value += 1
+        notify_bundle.main()
+        self.assertEqual(self.post.call_count, 2)
+        self.assertIn(os.environ["MESSAGE"], self.post.call_args.args[1])
+
+    def test_quiet_check_delivers_deferred_qa_once_without_repeating_failures(self):
+        notify_bundle.main()
+        self.clock.return_value += 24 * 3600
+        os.environ["GITHUB_RUN_ID"] = "2"
+        manifest = Path(f"staged-{VARIANT}/manifest.json")
+        manifest.parent.mkdir()
+        manifest.write_text(json.dumps({"id": VARIANT, "version": TAG, "torch_version": "2.14.1"}))
+        notify_bundle.main()
+        self.post.assert_called_once()
+        self.assertIn("1 of 1 variants staged", Path("summary.md").read_text())
+        manifest.unlink()
+        os.environ.update(GITHUB_RUN_ID="3", VARIANTS="[]")
+        self.clock.return_value += 48 * 3600
+        notify_bundle.main()
+        self.assertEqual(self.post.call_count, 2)
+        text = self.post.call_args.args[1]
+        self.assertIn(f"/actions/runs/2|{TAG}", text)
+        self.assertNotIn("No staging confirmation", text)
+        self.clock.return_value += 72 * 3600
+        notify_bundle.main()
+        self.assertEqual(self.post.call_count, 2)
+
+    def test_manual_reports_do_not_consume_or_extend_the_interval(self):
+        notify_bundle.main()
+        self.clock.return_value += 24 * 3600
+        for event in ("workflow_dispatch", "push"):
+            with patch.dict(os.environ, GITHUB_EVENT_NAME=event):
+                notify_bundle.main()
+        self.assertEqual(self.post.call_count, 3)
+        self.clock.return_value += 48 * 3600
+        notify_bundle.main()
+        self.assertEqual(self.post.call_count, 4)
+
+    def test_failed_delivery_does_not_start_the_interval(self):
+        self.post.side_effect = RuntimeError("Slack rejected the bundle notification")
+        with self.assertRaises(RuntimeError):
+            notify_bundle.main()
+        self.post.side_effect = None
+        notify_bundle.main()
+        self.assertEqual(self.post.call_count, 2)
 
 
 class ReleaseInputs(unittest.TestCase):

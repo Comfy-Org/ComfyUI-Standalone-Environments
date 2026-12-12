@@ -39,7 +39,7 @@ editing this file - no app release needed.
 
 ## Stable standalone bundles
 
-Every six hours, **Build Standalone Environment** checks the latest
+Once a day at 18:23 UTC, **Build Standalone Environment** checks the latest
 published stable ComfyUI release against each variant’s `comfyui_version`
 in R2’s `latest.json`. It skips variants already live or staged for that
 release. A failed variant retries on the next check. Successful variants
@@ -109,10 +109,15 @@ Use the package specifiers in the variant’s `requirements-*.txt` file.
 ### Slack reminders
 
 Set the repository secret `SLACK_WEBHOOK_URL` to the incoming webhook for
-the QA channel. One message goes out after the build matrix finishes,
-including partial failures. Checks with nothing to build stay quiet.
-Promotion and rollback also report their results. Without a webhook,
-the same information is available in the Actions run summary.
+the QA channel. Scheduled checks post at most once every 72 hours,
+including planning failures and partial builds. GitHub Actions caches
+the time of the last successful post and links to any builds staged
+since then. The next eligible check includes those QA links, even if
+there is nothing new to build. Other empty checks stay quiet. Each run
+still reports its results in the Actions summary.
+
+Manual builds, tag pushes, promotions and rollbacks report immediately
+and do not affect the scheduled reminders.
 
 ### Manual builds and hotfixes
 
