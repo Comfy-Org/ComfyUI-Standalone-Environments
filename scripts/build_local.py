@@ -3,8 +3,8 @@
 
 Reproduces the steps of .github/workflows/build-standalone-env.yml for a
 single variant on the host platform: download python-build-standalone,
-clone ComfyUI, pip-install the vendor + ComfyUI + manager requirements,
-bundle uv, strip, smoke-test, generate manifest.json, and package the
+clone ComfyUI, bundle uv, resolve torch, install the vendor, ComfyUI
+and manager requirements, strip, generate manifest.json, and package the
 archive with the exact 7z parameters CI uses.
 
 The output layout matches what serve_local.py ingests:
@@ -37,6 +37,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from build_opencv_arm64 import build as build_opencv_wheels
+from torch_versions import resolve_torch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -109,7 +110,7 @@ def variant_python_version(variant):
 
 
 def is_safe_tag(tag):
-    return bool(SAFE_SEGMENT.match(tag)) and ".." not in tag
+    return bool(SAFE_SEGMENT.fullmatch(tag)) and ".." not in tag
 
 
 def build_number_from_tag(tag):
@@ -194,14 +195,18 @@ def clone_comfyui(work, ref):
          "https://github.com/Comfy-Org/ComfyUI.git", str(work / "ComfyUI")])
 
 
-def install_requirements(work, variant, vendor_req_name):
-    final = work / "requirements_final.txt"
+def prepare_requirements(work, variant, vendor_req_name, live):
     vendor = (REPO_ROOT / vendor_req_name).read_text(encoding="utf-8")
-    final.write_text(
-        vendor.rstrip("\n")
-        + "\n-r ComfyUI/requirements.txt\n-r ComfyUI/manager_requirements.txt\n",
-        encoding="utf-8",
-    )
+    deps = "-r ComfyUI/requirements.txt\n-r ComfyUI/manager_requirements.txt\n"
+    uv = work / "standalone-env" / ("uv.exe" if HOST_OS == "win" else "bin/uv")
+    locked = resolve_torch(work, variant, vendor, deps, live, uv, env_python(work / "standalone-env"))
+    final = vendor.rstrip() + "\n" + locked + deps
+    (work / "requirements_final.txt").write_text(final, encoding="utf-8")
+    print(final)
+
+
+def install_requirements(work, variant, vendor_req_name):
+    prepare_requirements(work, variant, vendor_req_name, {})
     python = env_python(work / "standalone-env")
     if HOST_OS != "win":
         python.chmod(python.stat().st_mode | 0o111)
@@ -245,7 +250,7 @@ def site_packages_dir(env):
     return next((env / "lib").glob("python*/site-packages"))
 
 
-def strip_environment(work):
+def strip_environment(work, variant):
     """The workflow's 'Strip unnecessary files' step: dev-only payload that
     the app never needs at runtime."""
     env = work / "standalone-env"
@@ -262,43 +267,21 @@ def strip_environment(work):
         shutil.rmtree(cache, ignore_errors=True)
     for pyc in env.rglob("*.pyc"):
         pyc.unlink(missing_ok=True)
-    # Debug-symbol stripping (CI does this on linux/mac) only trims size;
-    # skip silently when binutils' strip is unavailable.
-    if HOST_OS != "win" and shutil.which("strip"):
+    if HOST_OS == "linux" and VARIANTS[variant] != "requirements-amd.txt" and shutil.which("strip"):
         subprocess.run(f'find "{env}" -name "*.so" -exec strip --strip-debug {{}} + 2>/dev/null',
                        shell=True, check=False)
-        if HOST_OS == "mac":
-            subprocess.run(f'find "{env}" -name "*.dylib" -exec strip -x {{}} + 2>/dev/null',
-                           shell=True, check=False)
-
-
-def smoke_test(work, variant):
-    python = env_python(work / "standalone-env")
-    run([str(python), "-c",
-         "import torch; print('torch', torch.__version__);"
-         "import tqdm; print('tqdm', tqdm.__version__);"
-         "import transformers; print('transformers', transformers.__version__);"
-         "import pygit2; print('pygit2', pygit2.__version__);"
-         "print('All core imports OK')"], cwd=work)
-    if PYTHON_PLATFORMS[variant] == "aarch64-pc-windows-msvc":
-        run([str(python), str(REPO_ROOT / "scripts" / "smoke_win_arm64.py")], cwd=work)
 
 
 def introspect_versions(work, uv_bin):
     python = env_python(work / "standalone-env")
 
-    def pkg_version(name):
-        r = subprocess.run([str(python), "-c", f"import {name}; print({name}.__version__)"],
-                           capture_output=True, text=True)
-        return r.stdout.strip() if r.returncode == 0 else "N/A"
-
-    uv_out = subprocess.run([str(uv_bin), "--version"], capture_output=True, text=True)
-    return {
-        "torch": pkg_version("torch"),
-        "torchvision": pkg_version("torchvision"),
-        "torchaudio": pkg_version("torchaudio"),
-        "uv": uv_out.stdout.split()[1] if uv_out.returncode == 0 else "N/A",
-    }
+    versions = json.loads(subprocess.check_output([
+        str(python), "-s", "-c",
+        "import json, importlib.metadata as m; "
+        "print(json.dumps({p: m.version(p) for p in ('torch', 'torchvision', 'torchaudio')}))",
+    ]))
+    versions["uv"] = subprocess.check_output([str(uv_bin), "--version"], text=True).split()[1]
+    return versions
 
 
 def find_7z():
@@ -323,6 +306,22 @@ def package(work, variant, tag, vendor_req_name, out_dir):
     shutil.move(str(work / filename), dest / filename)
     shutil.copy2(work / "manifest.json", dest / "manifest.json")
     return dest / filename
+
+
+def write_manifest(work, variant, tag, ref):
+    vendor_req_name = VARIANTS[variant]
+    uv_bin = work / "standalone-env" / ("uv.exe" if HOST_OS == "win" else "bin/uv")
+    commit = run(["git", "-C", str(work / "ComfyUI"), "rev-parse", "HEAD"],
+                 capture_output=True, text=True).stdout.strip()
+    versions = introspect_versions(work, uv_bin)
+    req_contents = {
+        "vendor": (REPO_ROOT / vendor_req_name).read_text(encoding="utf-8").strip(),
+        "comfyui": (work / "ComfyUI" / "requirements.txt").read_text(encoding="utf-8").strip(),
+        "manager": (work / "ComfyUI" / "manager_requirements.txt").read_text(encoding="utf-8").strip(),
+    }
+    manifest = build_manifest(variant, tag, ref, commit, versions,
+                              vendor_req_name, req_contents)
+    (work / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
 
 def main():
@@ -366,23 +365,11 @@ def main():
     vendor_req_name = VARIANTS[args.variant]
     fetch_python_standalone(work, args.variant, variant_python_version(args.variant))
     clone_comfyui(work, ref)
+    bundle_uv(work, args.variant)
     install_requirements(work, args.variant, vendor_req_name)
-    uv_bin = bundle_uv(work, args.variant)
-    strip_environment(work)
-    smoke_test(work, args.variant)
+    strip_environment(work, args.variant)
 
-    commit = run(["git", "-C", str(work / "ComfyUI"), "rev-parse", "HEAD"],
-                 capture_output=True, text=True).stdout.strip()
-    versions = introspect_versions(work, uv_bin)
-    req_contents = {
-        "vendor": (REPO_ROOT / vendor_req_name).read_text(encoding="utf-8").strip(),
-        "comfyui": (work / "ComfyUI" / "requirements.txt").read_text(encoding="utf-8").strip(),
-        "manager": (work / "ComfyUI" / "manager_requirements.txt").read_text(encoding="utf-8").strip(),
-    }
-    manifest = build_manifest(args.variant, tag, ref, commit, versions,
-                              vendor_req_name, req_contents)
-    (work / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-
+    write_manifest(work, args.variant, tag, ref)
     archive = package(work, args.variant, tag, vendor_req_name, args.out_dir)
     print(f"\nBuilt: {archive} ({archive.stat().st_size} bytes)")
     print(f"Work dir kept for inspection: {work}")

@@ -1,8 +1,5 @@
-# CPU-only requirements
-# Versions are pinned to prevent future pytorch releases from silently changing built environments.
-
 --extra-index-url https://download.pytorch.org/whl/cpu
 
-torch==2.12.1+cpu
-torchvision==0.27.1+cpu
-torchaudio==2.11.0+cpu
+torch>=2.12.1
+torchvision>=0.27.1
+torchaudio>=2.11.0

@@ -1,0 +1,91 @@
+name: Promote Standalone Environment
+run-name: "${{ inputs.operation }} ${{ inputs.variant }} ${{ inputs.tag }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: Variant id from .github/build-variants.yml
+        required: true
+      operation:
+        description: Publish immediately after manual QA or roll back to the previous bundle
+        type: choice
+        options:
+          - promote
+          - rollback
+        required: true
+      tag:
+        description: Staged bundle tag to promote (leave empty for rollback)
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  VARIANT: ${{ inputs.variant }}
+  OPERATION: ${{ inputs.operation }}
+  RELEASE_TAG: ${{ inputs.tag }}
+
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      change: ${{ steps.target.outputs.change }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: python -m pip install boto3==1.40.76
+      - name: Show the requested catalog change
+        id: target
+        env:
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: python scripts/bundle_release.py prepare
+
+  publish:
+    name: "${{ inputs.variant }} to ${{ fromJSON(needs.prepare.outputs.change || '{}').tag }}"
+    needs: prepare
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-standalone-env-metadata
+      queue: max
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: python -m pip install boto3==1.40.76
+      - name: Recheck approved change and update both Desktop catalogs
+        env:
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          APPROVED_CHANGE: ${{ needs.prepare.outputs.change }}
+        run: python scripts/bundle_release.py publish
+
+  notify:
+    needs: [prepare, publish]
+    if: always() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Report deployment result
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          MESSAGE: >-
+            ${{ inputs.operation }} ${{ inputs.variant }} ${{ fromJSON(needs.prepare.outputs.change || '{}').tag || inputs.tag }}:
+            preflight ${{ needs.prepare.result }},
+            publish ${{ needs.publish.result }}
+        run: python scripts/notify_bundle.py

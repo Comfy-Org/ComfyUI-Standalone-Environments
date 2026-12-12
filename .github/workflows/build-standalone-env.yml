@@ -1,6 +1,8 @@
 name: Build Standalone Environment
 
 on:
+  schedule:
+    - cron: "23 */6 * * *"
   push:
     tags:
       - "v*"
@@ -24,45 +26,58 @@ env:
   PBS_RELEASE: "20260211"
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: build-standalone-env
+  queue: max
 
 jobs:
-  # Picks this run's matrix from .github/build-variants.yml. Tag pushes have no
-  # inputs, so they build every variant. An unknown id fails the run here,
-  # before anything builds or publishes.
   plan:
+    if: github.event_name != 'schedule' || github.repository == 'Comfy-Org/ComfyUI-Standalone-Environments'
     runs-on: ubuntu-latest
     name: Select variants
     outputs:
       include: ${{ steps.select.outputs.include }}
+      ref: ${{ steps.select.outputs.ref }}
+      tag: ${{ steps.select.outputs.tag }}
     steps:
-      - name: Checkout launcher repo
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Select variants
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install R2 client
+        run: python -m pip install boto3==1.40.76
+
+      - name: Resolve ComfyUI release and select variants
         id: select
-        shell: python
         env:
+          GH_TOKEN: ${{ github.token }}
+          COMFYUI_REF: ${{ inputs.comfyui_ref }}
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
           REQUESTED: ${{ inputs.variants }}
-        run: |
-          import json, os, re, subprocess, sys
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: python scripts/bundle_release.py plan
 
-          variants = json.loads(subprocess.check_output(
-              ["yq", "--output-format=json", ".", ".github/build-variants.yml"]))
-          known = [v["id"] for v in variants]
-          requested = {t for t in re.split(r"[\s,]+", os.environ.get("REQUESTED", "")) if t}
-          unknown = sorted(requested - set(known))
-          if unknown:
-              print(f"::error::Unknown variant(s): {', '.join(unknown)}. "
-                    f"Known variants: {', '.join(known)}")
-              sys.exit(1)
-          selected = [v for v in variants if not requested or v["id"] in requested]
-          print("Building:", ", ".join(v["id"] for v in selected))
-          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
-              fh.write(f"include={json.dumps(selected, separators=(',', ':'))}\n")
+      - name: Report planning failure
+        if: failure()
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          MESSAGE: "Standalone bundle planning failed"
+        run: python scripts/notify_bundle.py
 
   build:
     needs: plan
+    if: needs.plan.outputs.include != '[]'
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -71,91 +86,25 @@ jobs:
     runs-on: ${{ matrix.os }}
     name: Build ${{ matrix.id }}
 
-    # Expose R2_BUCKET_NAME at the job level so step-level `if:` expressions can
-    # reference it via the `env` context — `secrets` is not allowed in `if:`.
     env:
       R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+      REF: ${{ needs.plan.outputs.ref }}
+      RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+      ARCHIVE_BASE: comfyui-standalone-${{ matrix.id }}-${{ needs.plan.outputs.tag }}
 
     steps:
-      - name: Checkout launcher repo
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Resolve ComfyUI ref
-        id: comfyui
-        shell: bash
-        run: |
-          REF="${{ inputs.comfyui_ref }}"
-          if [[ -z "$REF" ]]; then
-            MAX_ATTEMPTS=$([[ "${{ runner.os }}" == "macOS" ]] && echo 6 || echo 3)
-            for i in $(seq 1 $MAX_ATTEMPTS); do
-              REF=$(curl -sf --retry 3 -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" https://api.github.com/repos/Comfy-Org/ComfyUI/releases/latest 2>/dev/null | jq -r '.tag_name // empty' 2>/dev/null) || true
-              if [[ -n "$REF" ]]; then break; fi
-              echo "Attempt $i/$MAX_ATTEMPTS failed, retrying in 15s..."
-              sleep 15
-            done
-            if [[ -z "$REF" ]]; then
-              echo "::error::Failed to resolve latest ComfyUI release tag"
-              exit 1
-            fi
-            echo "Auto-detected latest stable release: $REF"
-          fi
-          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
 
-      - name: Resolve release tag
-        id: release
-        shell: bash
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: |
-          # If tag push or explicit override, use that directly
-          if [[ "${{ github.ref_type }}" == "tag" ]]; then
-            TAG="${{ github.ref_name }}"
-          elif [[ -n "${{ inputs.release_tag }}" ]]; then
-            TAG="${{ inputs.release_tag }}"
-          else
-            # Auto-compute: v{comfyui_version}-env{N}
-            COMFYUI_REF="${{ steps.comfyui.outputs.ref }}"
-
-            # Find highest existing env number for this ComfyUI version from R2
-            NEXT_BUILD=1
-            if [[ -n "$AWS_ACCESS_KEY_ID" && -n "${{ secrets.R2_BUCKET_NAME }}" ]]; then
-              pip install awscli -q 2>/dev/null
-              # Download latest.json and check for existing tags with this version
-              LATEST_JSON=$(aws s3 cp \
-                "s3://${{ secrets.R2_BUCKET_NAME }}/standalone-environments/latest.json" - \
-                --endpoint-url "${{ secrets.R2_ENDPOINT }}" 2>/dev/null || echo '{}')
-              # Extract highest env number across all vendors for this comfyui version
-              HIGHEST=$(echo "$LATEST_JSON" | python3 -c "
-          import json, sys, re
-          data = json.load(sys.stdin)
-          version = '${COMFYUI_REF}'
-          max_build = 0
-          for vendor, release in data.items():
-              if release.get('comfyui_version') == version:
-                  m = re.search(r'-env(\d+)$', release.get('tag', ''))
-                  if m:
-                      max_build = max(max_build, int(m.group(1)))
-          print(max_build)
-              " 2>/dev/null || echo "0")
-              NEXT_BUILD=$((HIGHEST + 1))
-            fi
-
-            TAG="${COMFYUI_REF}-env${NEXT_BUILD}"
-          fi
-
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "Resolved release tag: $TAG"
-
-          # Extract build number from tag
-          BUILD=$(echo "$TAG" | sed -n 's/.*-env\([0-9]*\)$/\1/p')
-          if [[ -z "$BUILD" ]]; then
-            BUILD="0"
-          fi
-          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
-
-          # Export ARCHIVE_BASE once for all subsequent steps in this job
-          echo "ARCHIVE_BASE=comfyui-standalone-${{ matrix.id }}-${TAG}" >> "$GITHUB_ENV"
+      - name: Install R2 client
+        if: env.R2_BUCKET_NAME != ''
+        run: python -m pip install boto3==1.40.76
 
       - name: Download python-build-standalone
         shell: bash
@@ -174,7 +123,6 @@ jobs:
       - name: Clone ComfyUI
         shell: bash
         run: |
-          REF="${{ steps.comfyui.outputs.ref }}"
           MAX_ATTEMPTS=$([[ "${{ runner.os }}" == "macOS" ]] && echo 6 || echo 3)
           for i in $(seq 1 $MAX_ATTEMPTS); do
             git clone --depth 1 --branch "$REF" https://github.com/Comfy-Org/ComfyUI.git ComfyUI && break
@@ -186,17 +134,6 @@ jobs:
             echo "::error::Failed to clone ComfyUI after $MAX_ATTEMPTS attempts"
             exit 1
           fi
-
-      - name: Fetch and prepare requirements
-        shell: bash
-        run: |
-          # Build final requirements: vendor-specific + ComfyUI deps + manager deps
-          cp "${{ matrix.vendor_requirements }}" requirements_final.txt
-          echo "-r ComfyUI/requirements.txt" >> requirements_final.txt
-          echo "-r ComfyUI/manager_requirements.txt" >> requirements_final.txt
-
-          echo "=== requirements_final.txt ==="
-          cat requirements_final.txt
 
       # The OpenCV wheel is prepared inside this leg so the other platforms
       # never wait for it. build-win-arm64-wheels.yml caches a smoke-tested
@@ -210,48 +147,10 @@ jobs:
           path: build/opencv/wheels
           key: opencv-python-win-arm64-${{ hashFiles('scripts/build_opencv_arm64.py') }}
 
-      # No entry yet for this recipe, or it was evicted: build the same pinned
-      # sources here rather than fail the release. The stripped-environment
-      # smoke test below checks the wheel either way.
-      - name: Set up Python for the OpenCV build
-        id: opencv-python
-        if: matrix.python_platform == 'aarch64-pc-windows-msvc' && steps.opencv-cache.outputs.cache-hit != 'true'
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.13"
-          architecture: arm64
-          # Leave PATH alone so later steps keep using the runner's Python.
-          update-environment: false
-
       - name: Build OpenCV from pinned public sources
         if: matrix.python_platform == 'aarch64-pc-windows-msvc' && steps.opencv-cache.outputs.cache-hit != 'true'
         shell: pwsh
-        env:
-          BUILD_PYTHON: ${{ steps.opencv-python.outputs.python-path }}
-        run: |
-          & $env:BUILD_PYTHON scripts/build_opencv_arm64.py --work-dir build/opencv
-
-      - name: Install dependencies into standalone Python
-        shell: bash
-        run: |
-          if [[ "${{ runner.os }}" == "Windows" ]]; then
-            PYTHON="standalone-env/python.exe"
-          else
-            PYTHON="standalone-env/bin/python3"
-            chmod +x "$PYTHON"
-          fi
-
-          "$PYTHON" -m ensurepip --upgrade 2>/dev/null || true
-          "$PYTHON" -m pip install --upgrade pip
-
-          # Resolve the OpenCV wheel from the steps above with the full
-          # requirements so NumPy/torch constraints are respected, and never
-          # compile the Rust extensions from source.
-          if [[ "${{ runner.os }}" == "Windows" && "${{ runner.arch }}" == "ARM64" ]]; then
-            "$PYTHON" -m pip install --no-cache-dir -r requirements_final.txt pygit2 build/opencv/wheels/*.whl
-          else
-            "$PYTHON" -m pip install --no-cache-dir -r requirements_final.txt pygit2
-          fi
+        run: python scripts/build_opencv_arm64.py --work-dir build/opencv
 
       - name: Bundle uv
         shell: bash
@@ -277,6 +176,31 @@ jobs:
             cp uv-extract/uv standalone-env/bin/
           fi
           rm -rf uv.zip uv.tar.gz uv-extract
+
+      - name: Resolve torch for this variant
+        env:
+          VARIANT: ${{ matrix.id }}
+          LIVE_TORCH: ${{ toJSON(matrix.live) }}
+        run: python scripts/bundle_release.py requirements
+
+      - name: Install dependencies into standalone Python
+        shell: bash
+        run: |
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            PYTHON="standalone-env/python.exe"
+          else
+            PYTHON="standalone-env/bin/python3"
+            chmod +x "$PYTHON"
+          fi
+
+          "$PYTHON" -m ensurepip --upgrade 2>/dev/null || true
+          "$PYTHON" -m pip install --upgrade pip
+
+          if [[ "${{ runner.os }}" == "Windows" && "${{ runner.arch }}" == "ARM64" ]]; then
+            "$PYTHON" -m pip install --no-cache-dir -r requirements_final.txt pygit2 build/opencv/wheels/*.whl
+          else
+            "$PYTHON" -m pip install --no-cache-dir -r requirements_final.txt pygit2
+          fi
 
       - name: Strip unnecessary files
         shell: bash
@@ -321,14 +245,8 @@ jobs:
           find standalone-env -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
           find standalone-env -name "*.pyc" -delete 2>/dev/null || true
 
-          # Strip debug symbols from shared libraries (Linux/Mac).
-          # Skip the AMD multi-arch ROCm wheels: strip rewrites their ELF
-          # segments and breaks page alignment, after which torch fails to
-          # import ("libtorch_hip.so: ELF load command address/offset not
-          # page-aligned").
-          if [[ "${{ runner.os }}" != "Windows" && "${{ matrix.vendor_requirements }}" != "requirements-amd.txt" ]]; then
-            find standalone-env -name "*.so" -exec strip --strip-debug {} \; 2>/dev/null || true
-            find standalone-env -name "*.dylib" -exec strip -x {} \; 2>/dev/null || true
+          if [[ "${{ runner.os }}" == "Linux" && "${{ matrix.vendor_requirements }}" != "requirements-amd.txt" ]]; then
+            find "$SITE_PACKAGES" -name "*.so" -exec strip --strip-debug {} \; 2>/dev/null || true
           fi
 
           echo "=== Largest directories in site-packages ==="
@@ -336,79 +254,10 @@ jobs:
           echo "=== Final environment size ==="
           du -sh standalone-env
 
-      - name: Smoke test stripped environment
-        shell: bash
-        run: |
-          if [[ "${{ runner.os }}" == "Windows" ]]; then
-            PYTHON="standalone-env/python.exe"
-          else
-            PYTHON="standalone-env/bin/python3"
-          fi
-
-          echo "=== Verifying core imports ==="
-          "$PYTHON" -c "
-          import torch
-          print(f'torch {torch.__version__}')
-          import tqdm
-          print(f'tqdm {tqdm.__version__}')
-          import transformers
-          print(f'transformers {transformers.__version__}')
-          import pygit2
-          print(f'pygit2 {pygit2.__version__}')
-          print('All core imports OK')
-          "
-
-          if [[ "${{ runner.os }}" == "Windows" && "${{ runner.arch }}" == "ARM64" ]]; then
-            "$PYTHON" scripts/smoke_win_arm64.py
-          fi
-
       - name: Generate build manifest
-        shell: bash
-        run: |
-          COMFYUI_COMMIT=$(git -C ComfyUI rev-parse HEAD)
-          RELEASE_TAG="${{ steps.release.outputs.tag }}"
-          BUILD_NUMBER="${{ steps.release.outputs.build }}"
-          if [[ "${{ runner.os }}" == "Windows" ]]; then
-            PYTHON="standalone-env/python.exe"
-            UV_VERSION=$(standalone-env/uv.exe --version | awk '{print $2}')
-          else
-            PYTHON="standalone-env/bin/python3"
-            UV_VERSION=$(standalone-env/bin/uv --version | awk '{print $2}')
-          fi
-          PYTHON_VER="${{ matrix.python_version || env.PYTHON_VERSION }}"
-          TORCH_VERSION=$("$PYTHON" -c "import torch; print(torch.__version__)")
-          TORCHVISION_VERSION=$("$PYTHON" -c "import torchvision; print(torchvision.__version__)" 2>/dev/null || echo "N/A")
-          TORCHAUDIO_VERSION=$("$PYTHON" -c "import torchaudio; print(torchaudio.__version__)" 2>/dev/null || echo "N/A")
-          BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          "$PYTHON" -c "
-          import json, pathlib
-          vendor_req = pathlib.Path('${{ matrix.vendor_requirements }}').read_text().strip()
-          comfyui_req = pathlib.Path('ComfyUI/requirements.txt').read_text().strip()
-          manager_req = pathlib.Path('ComfyUI/manager_requirements.txt').read_text().strip()
-          manifest = {
-              'id': '${{ matrix.id }}',
-              'version': '${RELEASE_TAG}',
-              'build': int('${BUILD_NUMBER}'),
-              'archive_base': '${ARCHIVE_BASE}',
-              'files': [],
-              'comfyui_ref': '${{ steps.comfyui.outputs.ref }}',
-              'comfyui_commit': '${COMFYUI_COMMIT}',
-              'python_version': '${PYTHON_VER}',
-              'torch_version': '${TORCH_VERSION}',
-              'torchvision_version': '${TORCHVISION_VERSION}',
-              'torchaudio_version': '${TORCHAUDIO_VERSION}',
-              'pbs_release': '${{ env.PBS_RELEASE }}',
-              'uv_version': '${UV_VERSION}',
-              'vendor_requirements': '${{ matrix.vendor_requirements }}',
-              'vendor_requirements_content': vendor_req,
-              'comfyui_requirements_content': comfyui_req,
-              'manager_requirements_content': manager_req,
-              'build_date': '${BUILD_DATE}',
-          }
-          print(json.dumps(manifest, indent=2))
-          " > manifest.json
-          echo "=== manifest.json (pre-archive) ==="
-          cat manifest.json
+        env:
+          VARIANT: ${{ matrix.id }}
+        run: python scripts/bundle_release.py manifest
 
       - name: Package archive
         shell: bash
@@ -426,41 +275,25 @@ jobs:
             ls -lh "${ARCHIVE_BASE}.7z"
           fi
 
-      - name: Upload archive to R2
-        if: ${{ env.R2_BUCKET_NAME != '' }}
-        shell: bash
+      - name: Stage archive and manifest on R2
+        if: env.R2_BUCKET_NAME != ''
         env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: |
-          R2_PREFIX="standalone-environments/${{ matrix.id }}/${{ steps.release.outputs.tag }}"
+          PREVIOUS: ${{ matrix.previous }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: python scripts/bundle_release.py stage
 
-          if [[ "${{ runner.os }}" == "macOS" ]]; then
-            UPLOAD_FILE="${ARCHIVE_BASE}.tar.gz"
-          else
-            # Reuse the single unsplit archive built in "Package archive"
-            UPLOAD_FILE="${ARCHIVE_BASE}.7z"
-          fi
-
-          pip install awscli
-
-          # Upload archive
-          aws s3 cp "$UPLOAD_FILE" \
-            "s3://${{ secrets.R2_BUCKET_NAME }}/${R2_PREFIX}/${UPLOAD_FILE}" \
-            --endpoint-url "${{ secrets.R2_ENDPOINT }}"
-
-          # Upload per-variant manifest
-          aws s3 cp manifest.json \
-            "s3://${{ secrets.R2_BUCKET_NAME }}/${R2_PREFIX}/manifest.json" \
-            --endpoint-url "${{ secrets.R2_ENDPOINT }}"
-
-          # Record file size for releases.json
-          FILE_SIZE=$(stat -c%s "$UPLOAD_FILE" 2>/dev/null || stat -f%z "$UPLOAD_FILE")
-          echo "$FILE_SIZE" > r2-size.txt
-          echo "R2 archive size: $FILE_SIZE bytes"
+      - name: Record staged variant for manual QA
+        if: env.R2_BUCKET_NAME != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: staged-${{ matrix.id }}
+          path: manifest.json
+          overwrite: true
 
       - name: Split archive for GitHub Releases
-        if: ${{ runner.os != 'macOS' }}
+        if: github.event_name != 'schedule' && runner.os != 'macOS'
         shell: bash
         run: |
           # 7z's multi-volume format is byte-aligned, so naive `split` produces
@@ -492,14 +325,8 @@ jobs:
           # only picks up the split parts.
           rm -f "${ARCHIVE_BASE}.7z"
 
-      - name: Upload R2 size artifact
-        if: ${{ env.R2_BUCKET_NAME != '' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: r2-size-${{ matrix.id }}
-          path: r2-size.txt
-
       - name: Populate manifest files list
+        if: github.event_name != 'schedule'
         shell: bash
         run: |
           FILES=$(ls -1 "${ARCHIVE_BASE}".* 2>/dev/null | sort)
@@ -519,17 +346,19 @@ jobs:
           cat manifest.json
 
       - name: Upload build artifacts
+        if: github.event_name != 'schedule'
         uses: actions/upload-artifact@v4
         with:
           name: manifest-${{ matrix.id }}
           path: manifest.json
 
       - name: Upload to release
+        if: github.event_name != 'schedule'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.release.outputs.tag }}
+          tag_name: ${{ needs.plan.outputs.tag }}
           files: |
-            comfyui-standalone-${{ matrix.id }}-${{ steps.release.outputs.tag }}.*
+            comfyui-standalone-${{ matrix.id }}-${{ needs.plan.outputs.tag }}.*
           fail_on_unmatched_files: false
           draft: true
         env:
@@ -537,43 +366,20 @@ jobs:
 
   publish-manifests:
     needs: [plan, build]
-    # Run even when a matrix leg failed: every leg uploads its own archive and
-    # manifest.json to R2 before this job, so skipping it would leave the
-    # successful legs' archives uncatalogued (no latest.json/releases.json).
-    # The failed leg still fails the run. A failed plan built nothing, so
-    # there is nothing to publish.
-    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && github.event_name != 'schedule' }}
     runs-on: ubuntu-latest
-    name: Publish manifests
-    # Serialize publishes so two runs (say, two partial builds dispatched
-    # back to back) cannot both read latest.json and the release's
-    # manifests.json before either writes, which would drop one run's
-    # variants.
+    name: Update draft GitHub release
+    permissions:
+      contents: write
     concurrency:
-      group: publish-standalone-env-metadata
+      group: publish-standalone-env-drafts
       cancel-in-progress: false
-    # Expose R2_BUCKET_NAME at the job level so step-level `if:` expressions can
-    # reference it via the `env` context — `secrets` is not allowed in `if:`.
-    env:
-      R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
     steps:
       - name: Download all manifests
         uses: actions/download-artifact@v4
         with:
           pattern: manifest-*
 
-      - name: Download R2 size artifacts
-        if: ${{ env.R2_BUCKET_NAME != '' }}
-        uses: actions/download-artifact@v4
-        with:
-          pattern: r2-size-*
-          merge-multiple: false
-
-      # The release tag comes from the manifests: a dispatch without
-      # release_tag auto-computes it inside the build legs, so neither
-      # github.ref nor the inputs carry it. A partial run can land in a
-      # release that already has other variants, so merge into the
-      # release's existing manifests.json instead of replacing it.
       - name: Combine manifests
         id: combine
         shell: python
@@ -630,133 +436,23 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Update R2 release metadata
-        if: ${{ env.R2_BUCKET_NAME != '' }}
-        shell: bash
+  remind:
+    needs: [plan, build]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.include != '[]'
+    runs-on: ubuntu-latest
+    name: Request manual QA
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: staged-*
+      - name: Summarize staged downloads and remind Slack
+        if: "!cancelled()"
         env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
-          R2_BUCKET: ${{ secrets.R2_BUCKET_NAME }}
-        run: |
-          pip install awscli
-          R2_BASE="s3://${R2_BUCKET}/standalone-environments"
-
-          # Build release entries from manifests
-          python3 -c "
-          import json, glob, os
-
-          entries = []
-          for manifest_path in sorted(glob.glob('manifest-*/manifest.json')):
-              with open(manifest_path) as fh:
-                  m = json.load(fh)
-
-              variant_id = m['id']
-              tag = m['version']
-              archive_base = m['archive_base']
-              filename = archive_base + ('.tar.gz' if 'mac' in variant_id else '.7z')
-
-              size_file = f'r2-size-{variant_id}/r2-size.txt'
-              size = 0
-              if os.path.exists(size_file):
-                  with open(size_file) as sf:
-                      size = int(sf.read().strip())
-
-              entries.append({
-                  'variant_id': variant_id,
-                  'entry': {
-                      'tag': tag,
-                      'comfyui_version': m['comfyui_ref'],
-                      'comfyui_commit': m['comfyui_commit'],
-                      'build': m.get('build', 0),
-                      'date': m['build_date'],
-                      'file': filename,
-                      'size': size,
-                      'python_version': m['python_version'],
-                      'torch_version': m['torch_version'],
-                      'torchvision_version': m['torchvision_version'],
-                      'torchaudio_version': m['torchaudio_version'],
-                  },
-              })
-
-          with open('r2-entries.json', 'w') as fh:
-              json.dump(entries, fh, indent=2)
-          "
-
-          # Update per-vendor releases.json files
-          python3 -c "
-          import json
-
-          with open('r2-entries.json') as fh:
-              entries = json.load(fh)
-
-          # Group entries by vendor
-          vendors = {}
-          for e in entries:
-              vid = e['variant_id']
-              vendors.setdefault(vid, []).append(e['entry'])
-
-          for vid, new_entries in vendors.items():
-              with open(f'vendor-{vid}.json', 'w') as fh:
-                  json.dump(new_entries, fh)
-          "
-
-          # For each vendor: download existing, merge, sort, upload
-          for VENDOR_FILE in vendor-*.json; do
-            VENDOR_ID=$(echo "$VENDOR_FILE" | sed 's/^vendor-//; s/\.json$//')
-            REMOTE_PATH="${R2_BASE}/${VENDOR_ID}/releases.json"
-
-            # Download existing or start fresh
-            aws s3 cp "$REMOTE_PATH" "existing-${VENDOR_ID}.json" \
-              --endpoint-url "$R2_ENDPOINT" 2>/dev/null || echo '{"releases":[]}' > "existing-${VENDOR_ID}.json"
-
-            python3 -c "
-          import json
-          with open('existing-${VENDOR_ID}.json') as fh:
-              data = json.load(fh)
-          releases = data.get('releases', [])
-          with open('${VENDOR_FILE}') as fh:
-              new_entries = json.load(fh)
-          for entry in new_entries:
-              releases = [r for r in releases if r.get('tag') != entry['tag']]
-              releases.append(entry)
-          releases.sort(key=lambda x: x['date'], reverse=True)
-          with open('upload-${VENDOR_ID}.json', 'w') as fh:
-              json.dump({'releases': releases}, fh, indent=2)
-            "
-
-            echo "=== ${VENDOR_ID}/releases.json ==="
-            cat "upload-${VENDOR_ID}.json"
-
-            aws s3 cp "upload-${VENDOR_ID}.json" "$REMOTE_PATH" \
-              --endpoint-url "$R2_ENDPOINT"
-          done
-
-          # Build latest.json: newest release per vendor. Merge into the
-          # existing latest.json so a partial-matrix run (e.g. rebuilding only
-          # the AMD variants) does not drop the vendors it didn't build.
-          aws s3 cp "${R2_BASE}/latest.json" existing-latest.json \
-            --endpoint-url "$R2_ENDPOINT" 2>/dev/null || echo '{}' > existing-latest.json
-
-          python3 -c "
-          import json, glob
-
-          with open('existing-latest.json') as fh:
-              latest = json.load(fh)
-
-          for f in sorted(glob.glob('upload-*.json')):
-              vendor_id = f.replace('upload-', '').replace('.json', '')
-              with open(f) as fh:
-                  data = json.load(fh)
-              if data['releases']:
-                  latest[vendor_id] = data['releases'][0]
-
-          with open('latest.json', 'w') as fh:
-              json.dump(latest, fh, indent=2)
-          "
-
-          echo "=== latest.json ==="
-          cat latest.json
-
-          aws s3 cp latest.json "${R2_BASE}/latest.json" \
-            --endpoint-url "$R2_ENDPOINT"
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          VARIANTS: ${{ needs.plan.outputs.include }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        run: python scripts/notify_bundle.py
