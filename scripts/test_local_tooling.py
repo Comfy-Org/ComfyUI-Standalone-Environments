@@ -231,7 +231,7 @@ class OpenCvWheelCache(unittest.TestCase):
     @staticmethod
     def cache_entries(text):
         return re.findall(
-            r"uses: actions/cache(?:/restore)?@\S+\n\s+with:\n\s+path: (\S+)\n\s+key: (.+)$",
+            r"uses: actions/cache(?:/restore)?@\S+\n\s+with:\n\s+path: (\S+)\n\s+key: (opencv-python-.+)$",
             text, re.M)
 
     def test_release_restores_the_entry_the_wheel_workflow_saves(self):
@@ -286,6 +286,9 @@ class WorkflowParity(unittest.TestCase):
         self.assertIn("python scripts/bundle_release.py plan", self.text)
         self.assertIn('".github/build-variants.yml"', planner)
         self.assertIn("include: ${{ fromJSON(needs.plan.outputs.include) }}", self.text)
+
+    def test_stable_bundle_check_runs_once_a_day(self):
+        self.assertEqual(re.findall(r'(?m)^    - cron: "(.+)"$', self.text), ["23 18 * * *"])
 
     def test_python_and_pbs_defaults_match(self):
         self.assertIn(f'PYTHON_VERSION: "{build_local.PYTHON_VERSION}"', self.text)

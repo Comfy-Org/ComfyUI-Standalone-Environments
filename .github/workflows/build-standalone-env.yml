@@ -2,7 +2,7 @@ name: Build Standalone Environment
 
 on:
   schedule:
-    - cron: "23 */6 * * *"
+    - cron: "23 18 * * *"
   push:
     tags:
       - "v*"
@@ -65,13 +65,6 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: python scripts/bundle_release.py plan
-
-      - name: Report planning failure
-        if: failure()
-        env:
-          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
-          MESSAGE: "Standalone bundle planning failed"
-        run: python scripts/notify_bundle.py
 
   build:
     needs: plan
@@ -439,20 +432,29 @@ jobs:
   remind:
     needs: [plan, build]
     if: >-
-      !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.include != '[]'
+      !cancelled() && (needs.plan.result == 'success' || needs.plan.result == 'failure')
     runs-on: ubuntu-latest
     name: Request manual QA
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Keep scheduled Slack reminders across runs
+        if: github.event_name == 'schedule'
+        uses: actions/cache@v6
+        with:
+          path: bundle-slack.json
+          key: bundle-slack-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: bundle-slack-v1-
       - uses: actions/download-artifact@v4
+        if: needs.plan.result == 'success' && needs.plan.outputs.include != '[]'
         with:
           pattern: staged-*
       - name: Summarize staged downloads and remind Slack
         if: "!cancelled()"
         env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          MESSAGE: ${{ needs.plan.result == 'failure' && 'Standalone bundle planning failed' || '' }}
           VARIANTS: ${{ needs.plan.outputs.include }}
           RELEASE_TAG: ${{ needs.plan.outputs.tag }}
         run: python scripts/notify_bundle.py
