@@ -155,7 +155,7 @@ jobs:
               UV_ARCHIVE="uv-x86_64-pc-windows-msvc.zip"
             fi
             curl -L -o uv.zip "https://github.com/astral-sh/uv/releases/latest/download/${UV_ARCHIVE}"
-            unzip uv.zip -d uv-extract
+            python -m zipfile -e uv.zip uv-extract
             cp uv-extract/uv.exe standalone-env/
           elif [[ "${{ runner.os }}" == "macOS" ]]; then
             UV_ARCHIVE="uv-aarch64-apple-darwin.tar.gz"
