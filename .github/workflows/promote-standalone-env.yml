@@ -75,7 +75,9 @@ jobs:
 
   notify:
     needs: [prepare, publish]
-    if: always() && github.ref == 'refs/heads/main'
+    if: >-
+      always() && github.ref == 'refs/heads/main' &&
+      (inputs.operation == 'rollback' || needs.prepare.result != 'success' || needs.publish.result != 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

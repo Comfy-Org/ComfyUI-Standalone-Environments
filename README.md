@@ -116,8 +116,9 @@ since then. The next eligible check includes those QA links, even if
 there is nothing new to build. Other empty checks stay quiet. Each run
 still reports its results in the Actions summary.
 
-Manual builds, tag pushes, promotions and rollbacks report immediately
-and do not affect the scheduled reminders.
+Successful promotions stay quiet in Slack. Check GitHub Actions for the
+variant, tag and result. Manual builds, tag pushes, unsuccessful promotions
+and all rollbacks report immediately without affecting scheduled reminders.
 
 ### Manual builds and hotfixes
 
