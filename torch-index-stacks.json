@@ -110,6 +110,20 @@
       "noteKey": "pytorchIndexNoteCu126"
     },
     {
+      "indexTag": "cu126",
+      "accel": "nvidia",
+      "platforms": ["win32", "linux"],
+      "packages": {
+        "torch": "2.14.1+cu126",
+        "torchvision": "0.29.1+cu126",
+        "torchaudio": "2.11.0+cu126"
+      },
+      "date": "2026-09-30",
+      "computeCap": { "min": 5.0, "max": 9.0 },
+      "pythonAbis": ["3.10", "3.11", "3.12", "3.13", "3.14"],
+      "noteKey": "pytorchIndexNoteCu126"
+    },
+    {
       "indexTag": "cu128",
       "accel": "nvidia",
       "platforms": ["win32", "linux"],
